@@ -54,6 +54,8 @@ captcha_samples/
 captcha_training_data/samples/
 captcha_training_data/tixcraft_samples/
 model/*.pth
+models/deep-text-recognition-benchmark/
+models/gemma-4-E2B-it/
 
 # 設定檔（含個人路徑與 chat_id）
 config.yaml
@@ -71,3 +73,4 @@ data/
 model/*.onnx.data
 model/charset.json
 ticket-filter/
+ticket-bot2/
