@@ -16,7 +16,7 @@ from ticket_bot.browser import BrowserEngine, PageWrapper, create_engine
 from ticket_bot.captcha.solver import CaptchaSolver
 from ticket_bot.config import AppConfig, EventConfig, SessionConfig
 from ticket_bot.network_trace import BROWSER_TRACE_URL_PATTERN, TixcraftTraceLogger
-from ticket_bot.platforms.tixcraft_parser import matches_any_keyword
+from ticket_bot.platforms.tixcraft_parser import detect_login_required, matches_any_keyword
 from ticket_bot.proxy.manager import ProxyManager
 
 logger = logging.getLogger(__name__)
@@ -60,6 +60,10 @@ COMING_SOON_JS = """
     return /coming soon|即將開賣|尚未開賣|即将开卖|まもなく販売開始/i.test(text);
 })()
 """
+
+
+class LoginRequiredError(RuntimeError):
+    """登入 gate 未通過時拋出。"""
 
 
 class TixcraftBot:
@@ -154,8 +158,8 @@ class TixcraftBot:
                 return
         logger.warning("等待導航逾時 (%.1fs)，URL 仍為 %s", timeout, old_url)
 
-    async def _wait_for_login(self, timeout: float = 120.0) -> None:
-        """等待使用者在瀏覽器中完成登入，最多等 timeout 秒"""
+    async def _wait_for_login(self, timeout: float = 120.0) -> bool:
+        """等待使用者在瀏覽器中完成登入，最多等 timeout 秒。"""
         elapsed = 0.0
         while elapsed < timeout:
             await self.page.sleep(2.0)
@@ -163,10 +167,48 @@ class TixcraftBot:
             url = await self._current_url()
             if "tixcraft.com" in url and "login" not in url and "facebook.com" not in url and "accounts.google.com" not in url:
                 logger.info("登入成功！目前頁面: %s", url)
-                return
+                return True
             if int(elapsed) % 10 == 0:
                 logger.info("等待登入中... (已等 %.0f 秒)", elapsed)
         logger.error("等待登入逾時 (%.0f 秒)", timeout)
+        return False
+
+    async def _is_login_required(self, url: str = "") -> bool:
+        """檢查目前是否落在登入需求狀態。"""
+        if not self.page:
+            return True
+        current_url = url or await self._current_url()
+        html = ""
+        try:
+            page_html = await self.page.evaluate("document.documentElement.outerHTML")
+            if isinstance(page_html, str):
+                html = page_html
+        except Exception:
+            html = ""
+        return detect_login_required(html, current_url)
+
+    async def ensure_login_gate(self, timeout: float = 120.0) -> None:
+        """硬性登入門檻：未登入不得進入後續流程。"""
+        current_url = await self._current_url()
+        if not await self._is_login_required(current_url):
+            logger.info("[%s] AUTH_READY: 已登入 (%s)", self._session_label, current_url)
+            return
+
+        logger.warning("[%s] AUTH_REQUIRED: 偵測到未登入，進入補登入流程", self._session_label)
+        await self.page.goto("https://tixcraft.com/login")
+        await self.page.sleep(0.5)
+
+        logged_in = await self._wait_for_login(timeout=timeout)
+        if not logged_in:
+            raise LoginRequiredError("登入未完成，run 已中止")
+
+        await self.page.goto(self.event.url)
+        await self.page.sleep(0.5)
+        final_url = await self._current_url()
+        if await self._is_login_required(final_url):
+            raise LoginRequiredError("登入驗證未通過，run 已中止")
+
+        logger.info("[%s] AUTH_READY: 登入驗證通過 (%s)", self._session_label, final_url)
 
     async def run(self) -> bool:
         """執行完整搶票流程，回傳是否成功進入結帳"""
@@ -188,6 +230,8 @@ class TixcraftBot:
 
         consecutive_errors = 0
         try:
+            await self.ensure_login_gate()
+
             # 依序處理每個頁面，根據當前 URL 決定動作
             for _ in range(500):  # 防止無限迴圈（含即將開賣自動刷新）
                 try:
@@ -271,11 +315,10 @@ class TixcraftBot:
                     game_name = url.rstrip("/").split("/")[-1]
                     await self.page.goto(f"https://tixcraft.com/activity/game/{game_name}")
                     await self.page.sleep(0.3)
-                elif "login" in url or "facebook.com" in url or "accounts.google.com" in url:
-                    logger.warning("偵測到登入頁面，請在瀏覽器中手動登入 tixcraft...")
-                    await self._wait_for_login()
-                    await self.page.goto(self.event.url)
-                    await self.page.sleep(0.3)
+                elif await self._is_login_required(url):
+                    logger.warning("偵測到未登入頁面，觸發硬性登入門檻")
+                    await self.ensure_login_gate()
+                    continue
                 else:
                     # 可能是 Cloudflare 挑戰頁
                     cf_passed = await self.page.handle_cloudflare()
@@ -293,6 +336,8 @@ class TixcraftBot:
             logger.error("搶票流程超過最大步驟數")
             return False
 
+        except LoginRequiredError:
+            raise
         except Exception:
             logger.exception("搶票流程發生錯誤")
             return False
@@ -493,7 +538,12 @@ URL: {url}
             return
 
         # 快速路徑：HTTP 直接抓 game → area URL
-        area_url = await self._select_game_http(url)
+        # 注意：HTTP 客戶端必須有 TIXUISID（登入 session），否則 tixcraft 認為未登入，
+        # 會導致後續瀏覽器跳到 ticket 頁時 session state 不一致被踢回登入頁。
+        http_has_session = bool(self._http_cookies.get("TIXUISID"))
+        if not http_has_session:
+            logger.debug("HTTP 客戶端缺少 TIXUISID，跳過 HTTP 快速路徑（改用瀏覽器導航）")
+        area_url = await self._select_game_http(url) if http_has_session else None
         if area_url:
             logger.info("HTTP 快速選場: → %s", area_url)
             # 再用 HTTP 抓 area → ticket URL
@@ -1212,7 +1262,10 @@ URL: {url}
             value = c.get("value", "")
             if name and value:
                 self._http_cookies[name] = value
-        logger.info("HTTP 客戶端 cookie 同步完成 (%d 個，含 HttpOnly)", len(self._http_cookies))
+        has_session = "TIXUISID" in self._http_cookies
+        logger.info("HTTP 客戶端 cookie 同步完成 (%d 個%s)",
+                     len(self._http_cookies),
+                     "，含 TIXUISID" if has_session else "，缺少 TIXUISID（HttpOnly 無法同步）")
 
         self._http_headers = {
             "User-Agent": await self.page.evaluate("navigator.userAgent"),
@@ -1416,17 +1469,49 @@ URL: {url}
                         }})()
                     """)
                 else:
-                    # 【安全模式】模擬人類打字行為
-                    input_el = await self.page.select(SEL_TICKET_CAPTCHA)
-                    if input_el:
-                        await self.page.evaluate(f"document.querySelector('{SEL_TICKET_CAPTCHA}').value = '';")
-                        logger.info("正在模擬人類輸入驗證碼：%s", text)
-                        await input_el.send_keys(text)
-                        await self.page.sleep(random.uniform(0.1, 0.3))
-                        submit_btn = await self.page.select('#form-ticket-ticket .btn-primary')
-                        if submit_btn:
-                            await submit_btn.click()
-                break # 填完就跳出
+                    # 【安全模式】用 JS 逐字輸入模擬人類打字（避免 nodriver send_keys 可能 hang 的問題）
+                    logger.info("正在模擬人類輸入驗證碼（JS安全模式）：%s", text)
+                    # 先清空輸入框
+                    await self.page.evaluate(f"""
+                        (() => {{
+                            const el = document.querySelector('{SEL_TICKET_CAPTCHA}');
+                            if (el) {{
+                                el.focus();
+                                el.value = '';
+                                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            }}
+                        }})()
+                    """)
+                    # 模擬人類逐字輸入（在 JS 中加隨機延遲）
+                    for char in text:
+                        await self.page.evaluate(f"""
+                            (() => {{
+                                const el = document.querySelector('{SEL_TICKET_CAPTCHA}');
+                                if (el) {{
+                                    el.value += '{char}';
+                                    el.dispatchEvent(new KeyboardEvent('keydown', {{ key: '{char}', bubbles: true }}));
+                                    el.dispatchEvent(new KeyboardEvent('keypress', {{ key: '{char}', bubbles: true }}));
+                                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                                    el.dispatchEvent(new KeyboardEvent('keyup', {{ key: '{char}', bubbles: true }}));
+                                }}
+                            }})()
+                        """)
+                        await self.page.sleep(random.uniform(0.08, 0.18))  # 模擬打字間隔
+                    # 等待短暫後提交（模擬閱讀確認）
+                    await self.page.sleep(random.uniform(0.2, 0.5))
+                    # 點擊提交按鈕
+                    submit_btn = await self.page.select('#form-ticket-ticket .btn-primary')
+                    if submit_btn:
+                        await submit_btn.click()
+                    else:
+                        # fallback: JS submit
+                        await self.page.evaluate("""
+                            (() => {
+                                const btn = document.querySelector('button[type="submit"]');
+                                if (btn) btn.click();
+                            })()
+                        """)
+                break  # 填完就跳出
 
         # ── 步驟四：訂票頁面 ────────────────────────────────────
 
@@ -1496,6 +1581,7 @@ URL: {url}
         await self.start_browser()
         if self.config.browser.pre_warm:
             await self.pre_warm()
+        await self.ensure_login_gate()
 
         # 先進入場次頁選對應場次，取得 area URL（未開賣時持續重試，保持瀏覽器開啟）
         area_url = await self._navigate_to_area()
@@ -1542,9 +1628,11 @@ URL: {url}
                 # 檢查是否在 area 頁面
                 if "/ticket/area/" not in url:
                     logger.warning("[第 %d 輪] 被導向: %s", round_num, url)
-                    if "login" in url or "facebook.com" in url:
-                        logger.warning("需要登入，請在瀏覽器中手動登入...")
-                        await self._wait_for_login()
+                    if await self._is_login_required(url):
+                        logger.warning("watch 偵測到未登入，觸發硬性登入門檻")
+                        await self.ensure_login_gate()
+                        await self.page.sleep(interval)
+                        continue
                     # 被導回場次頁時重新取得 area URL
                     if "/activity/game/" in url:
                         new_area = await self._navigate_to_area()

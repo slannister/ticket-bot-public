@@ -28,6 +28,18 @@ def _create_platform_bot(cfg, ev, session, use_api: bool = False):
     return TixcraftBot(cfg, ev, session=session)
 
 
+def _resolve_login_session(cfg, session_name: str):
+    sessions = cfg.sessions or []
+    if not sessions:
+        raise click.ClickException("找不到可用 sessions，請先設定 config.yaml")
+    if not session_name:
+        return sessions[0]
+    for sess in sessions:
+        if sess.name == session_name:
+            return sess
+    raise click.ClickException(f"找不到 session: {session_name}")
+
+
 async def _notify_all(cfg, event_name: str, url: str, status: str, platform: str = "tixcraft") -> None:
     """根據設定發送所有啟用的通知"""
     if cfg.notifications.telegram.enabled and cfg.notifications.telegram.bot_token:
@@ -62,6 +74,8 @@ async def _run_single_session(cfg, ev, session, dry_run: bool, use_api: bool = F
             await bot.start_browser()
             if hasattr(bot, "pre_warm"):
                 await bot.pre_warm()
+            if hasattr(bot, "ensure_login_gate"):
+                await bot.ensure_login_gate()
             elif hasattr(bot, "open_registration_page"):
                 await bot.open_registration_page()
             click.echo(f"[{label}] Dry-run 完成，瀏覽器已預熱")
@@ -77,7 +91,13 @@ async def _run_single_session(cfg, ev, session, dry_run: bool, use_api: bool = F
             else:
                 click.echo(f"[{label}] 搶票失敗")
             return success
-    except Exception:
+    except Exception as exc:
+        from ticket_bot.platforms.tixcraft import LoginRequiredError
+
+        if isinstance(exc, LoginRequiredError):
+            click.echo(f"[{label}] 登入未完成，run 已中止；請完成登入後重試")
+            logger.warning("[%s] run 因登入 gate 失敗而中止: %s", label, exc)
+            return False
         logger.exception("[%s] session 發生錯誤", label)
         return False
     finally:
@@ -299,10 +319,14 @@ def list_games(ctx):
 
 @cli.command()
 @click.option("--platform", type=click.Choice(["auto", "tixcraft", "kktix"]), default="auto", help="登入平台")
+@click.option("--session", "session_name", default="", help="指定登入用 session 名稱（預設第一個）")
 @click.pass_context
-def login(ctx, platform):
+def login(ctx, platform, session_name):
     """開啟瀏覽器讓你手動登入票務網站（登入後按 Enter 關閉）"""
+    import os
+
     cfg = load_config(ctx.obj["config_path"])
+    login_session = _resolve_login_session(cfg, session_name)
     target_platform = platform
     if target_platform == "auto":
         target_platform = cfg.events[0].platform if cfg.events else "tixcraft"
@@ -314,12 +338,16 @@ def login(ctx, platform):
         engine = create_engine(cfg.browser.engine)
         await engine.launch(
             headless=False,
-            user_data_dir=cfg.browser.user_data_dir,
+            user_data_dir=login_session.user_data_dir,
             executable_path=cfg.browser.executable_path,
             lang=cfg.browser.lang,
+            proxy_server=login_session.proxy_server if target_platform == "tixcraft" else "",
         )
         page = await engine.new_page(login_url)
-        click.echo(f"瀏覽器已開啟 {target_platform} 登入頁面。")
+        click.echo(
+            f"瀏覽器已開啟 {target_platform} 登入頁面（session={login_session.name}, "
+            f"profile={os.path.abspath(login_session.user_data_dir)}）。"
+        )
         click.echo("請在瀏覽器中完成登入，登入成功後回到這裡按 Enter 關閉瀏覽器...")
 
         await asyncio.get_event_loop().run_in_executor(None, input)
@@ -327,7 +355,7 @@ def login(ctx, platform):
         url = await page.current_url()
         click.echo(f"目前頁面: {url}")
         await engine.close()
-        click.echo("瀏覽器已關閉，登入狀態已儲存到 chrome_profile。")
+        click.echo(f"瀏覽器已關閉，登入狀態已儲存到 {os.path.abspath(login_session.user_data_dir)}。")
 
     asyncio.run(_login())
 

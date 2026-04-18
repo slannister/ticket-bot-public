@@ -1,10 +1,12 @@
 """captcha solver 測試（mock ddddocr）"""
 
+import io
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from PIL import Image
 
 from ticket_bot.config import CaptchaConfig
 
@@ -16,6 +18,13 @@ def mock_ddddocr():
         mock_ocr = MagicMock()
         mock_mod.DdddOcr.return_value = mock_ocr
         yield mock_ocr
+
+
+def _fake_png_bytes() -> bytes:
+    img = Image.new("L", (120, 40), color=255)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def test_solve_high_confidence(mock_ddddocr):
@@ -127,3 +136,89 @@ def test_custom_charset_txt_support(tmp_path, mock_ddddocr):
 
     assert solver._ort_session is fake_session
     assert solver._idx_to_char == {0: "", 1: "a", 2: "b", 3: "c"}
+
+
+def test_clova_engine_uses_clova_solver(mock_ddddocr):
+    """engine=clova_trba 時，應呼叫 ClovaTRBAEngine.solve"""
+    from ticket_bot.captcha.solver import CaptchaSolver
+
+    fake_clova = MagicMock()
+    fake_clova.solve.return_value = ("abcd", 0.88)
+
+    with patch("ticket_bot.captcha.solver.ClovaTRBAEngine", return_value=fake_clova):
+        solver = CaptchaSolver(
+            CaptchaConfig(
+                engine="clova_trba",
+                preprocess=False,
+                clova_repo_path="/tmp/repo",
+                clova_model_path="/tmp/model.pth",
+            )
+        )
+        text, conf = solver.solve(_fake_png_bytes())
+
+    assert text == "abcd"
+    assert conf == pytest.approx(0.88, abs=1e-6)
+    assert fake_clova.solve.call_count == 1
+    assert mock_ddddocr.classification.call_count == 0
+
+
+def test_clova_engine_init_error_propagates(mock_ddddocr):
+    """clova 初始化失敗時應拋出可讀錯誤"""
+    from ticket_bot.captcha.solver import CaptchaSolver
+
+    with patch(
+        "ticket_bot.captcha.solver.ClovaTRBAEngine",
+        side_effect=RuntimeError("missing clova files"),
+    ):
+        with pytest.raises(RuntimeError, match="missing clova files"):
+            CaptchaSolver(
+                CaptchaConfig(
+                    engine="clova_trba",
+                    clova_repo_path="/tmp/repo",
+                    clova_model_path="/tmp/model.pth",
+                )
+            )
+
+
+def test_gemma_hf_engine_uses_gemma_solver(mock_ddddocr):
+    """engine=gemma_e2b_hf 時，應呼叫 GemmaE2BHFEngine.solve"""
+    from ticket_bot.captcha.solver import CaptchaSolver
+
+    fake_gemma = MagicMock()
+    fake_gemma.solve.return_value = ("wxyz", 0.66)
+
+    with patch("ticket_bot.captcha.solver.GemmaE2BHFEngine", return_value=fake_gemma):
+        solver = CaptchaSolver(
+            CaptchaConfig(
+                engine="gemma_e2b_hf",
+                preprocess=False,
+                gemma_hf_model_id="google/gemma-4-E2B-it",
+                gemma_hf_local_dir="/tmp/gemma-4-E2B-it",
+                gemma_hf_max_new_tokens=16,
+            )
+        )
+        text, conf = solver.solve(_fake_png_bytes())
+
+    assert text == "wxyz"
+    assert conf == pytest.approx(0.66, abs=1e-6)
+    assert fake_gemma.solve.call_count == 1
+    assert mock_ddddocr.classification.call_count == 0
+
+
+def test_gemma_hf_engine_init_error_propagates(mock_ddddocr):
+    """gemma_e2b_hf 初始化失敗時應拋出可讀錯誤"""
+    from ticket_bot.captcha.solver import CaptchaSolver
+
+    with patch(
+        "ticket_bot.captcha.solver.GemmaE2BHFEngine",
+        side_effect=RuntimeError("gemma weights missing"),
+    ):
+        with pytest.raises(RuntimeError, match="gemma weights missing"):
+            CaptchaSolver(
+                CaptchaConfig(
+                    engine="gemma_e2b_hf",
+                    gemma_hf_model_id="google/gemma-4-E2B-it",
+                    gemma_hf_local_dir="/tmp/gemma-4-E2B-it",
+                    gemma_hf_max_new_tokens=16,
+                )
+            )

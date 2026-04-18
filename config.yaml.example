@@ -18,7 +18,7 @@ browser:
   api_mode: "off"                  # off=純瀏覽器 / checkout=結帳API / full=全流程API
 
 captcha:
-  engine: ddddocr
+  engine: ddddocr                  # ddddocr / clova_trba / gemma_e2b_hf
   beta_model: true
   char_ranges: 0                   # 0 = 不限制, 1 = 小寫 a-z（tixcraft 用 0 較準）
   confidence_threshold: 0.6
@@ -27,6 +27,11 @@ captcha:
   custom_model_path: "model/captcha_model.onnx" # 自訓練 ONNX 模型路徑（留空用預設模型）
   custom_charset_path: "model/charset.json"      # 自訓練模型字元集路徑（推薦 json；txt 也支援）
   collect_dir: ""                  # 驗證碼收集目錄（留空不收集，填路徑啟用，如 "./captcha_samples"）
+  clova_repo_path: "./models/deep-text-recognition-benchmark" # Clova repo 路徑
+  clova_model_path: "./models/deep-text-recognition-benchmark/weights/TPS-ResNet-BiLSTM-Attn.pth"
+  gemma_hf_model_id: "google/gemma-4-E2B-it" # Gemma 4 E2B Hugging Face model id
+  gemma_hf_local_dir: "./models/gemma-4-E2B-it"  # 已下載模型目錄（需含 safetensors）
+  gemma_hf_max_new_tokens: 16
 
 notifications:
   telegram:

@@ -1,0 +1,271 @@
+import json
+import signal
+
+import pytest
+
+from ticket_bot.browser.nodriver_engine import NodriverEngine
+
+
+@pytest.mark.asyncio
+async def test_nodriver_launch_retries_on_connect_refused(monkeypatch, tmp_path):
+    engine = NodriverEngine()
+    calls = {"count": 0}
+
+    class _FakeBrowser:
+        def stop(self):
+            return None
+
+    async def fake_start(**_kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise Exception("Failed to connect to browser")
+        return _FakeBrowser()
+
+    async def fake_sleep(_seconds: float):
+        return None
+
+    monkeypatch.setattr("ticket_bot.browser.nodriver_engine.uc.start", fake_start)
+    monkeypatch.setattr("ticket_bot.browser.nodriver_engine.asyncio.sleep", fake_sleep)
+
+    await engine.launch(
+        headless=True,
+        user_data_dir=str(tmp_path / "profile"),
+        executable_path="",
+        lang="zh-TW",
+    )
+
+    assert calls["count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_nodriver_launch_does_not_retry_non_retryable_error(monkeypatch, tmp_path):
+    engine = NodriverEngine()
+    calls = {"count": 0}
+
+    async def fake_start(**_kwargs):
+        calls["count"] += 1
+        raise Exception("invalid chrome flags")
+
+    async def fake_sleep(_seconds: float):
+        return None
+
+    monkeypatch.setattr("ticket_bot.browser.nodriver_engine.uc.start", fake_start)
+    monkeypatch.setattr("ticket_bot.browser.nodriver_engine.asyncio.sleep", fake_sleep)
+
+    with pytest.raises(RuntimeError, match="invalid chrome flags"):
+        await engine.launch(
+            headless=True,
+            user_data_dir=str(tmp_path / "profile"),
+            executable_path="",
+            lang="zh-TW",
+        )
+
+    assert calls["count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# _force_session_restore 測試
+# ---------------------------------------------------------------------------
+
+
+def test_force_session_restore_sets_crashed_exit_type(tmp_path):
+    """啟動前應將 exit_type 設為 Crashed 以保留 session cookie"""
+    default_dir = tmp_path / "Default"
+    default_dir.mkdir()
+    prefs = {"profile": {"exit_type": "Normal", "exited_cleanly": True}}
+    (default_dir / "Preferences").write_text(json.dumps(prefs))
+
+    NodriverEngine._force_session_restore(str(tmp_path))
+
+    result = json.loads((default_dir / "Preferences").read_text())
+    assert result["profile"]["exit_type"] == "Crashed"
+    assert result["profile"]["exited_cleanly"] is False
+
+
+def test_force_session_restore_no_prefs_file(tmp_path):
+    """沒有 Preferences 檔案時不應報錯"""
+    NodriverEngine._force_session_restore(str(tmp_path))  # 不拋例外即通過
+
+
+def test_force_session_restore_empty_dir():
+    """空字串 user_data_dir 不應報錯"""
+    NodriverEngine._force_session_restore("")  # 不拋例外即通過
+
+
+# ---------------------------------------------------------------------------
+# close() 優雅關閉測試
+# ---------------------------------------------------------------------------
+
+
+class _FakeConnection:
+    """模擬 nodriver Connection，記錄 CDP 呼叫"""
+
+    def __init__(self):
+        self.sent_commands = []
+
+    async def send(self, cmd):
+        self.sent_commands.append(type(cmd).__name__ if not callable(cmd) else str(cmd))
+
+
+class _FakeBrowserForClose:
+    """模擬 nodriver Browser，記錄 stop() 呼叫且追蹤 PID"""
+
+    def __init__(self, pid: int, connection=None):
+        self._process_pid = pid
+        self.connection = connection
+        self.stopped = False
+
+    def stop(self):
+        self.stopped = True
+
+
+def test_persist_session_cookies_in_db_converts_session_to_persistent(tmp_path):
+    """_persist_session_cookies_in_db 應將 tixcraft session cookie 改為 persistent"""
+    import sqlite3
+    import time
+
+    default_dir = tmp_path / "Default"
+    default_dir.mkdir()
+    db_path = default_dir / "Cookies"
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE cookies ("
+        "creation_utc INTEGER NOT NULL, host_key TEXT NOT NULL, "
+        "top_frame_site_key TEXT NOT NULL, name TEXT NOT NULL, "
+        "value TEXT NOT NULL, encrypted_value BLOB NOT NULL, "
+        "path TEXT NOT NULL, expires_utc INTEGER NOT NULL, "
+        "is_secure INTEGER NOT NULL, is_httponly INTEGER NOT NULL, "
+        "last_access_utc INTEGER NOT NULL, has_expires INTEGER NOT NULL, "
+        "is_persistent INTEGER NOT NULL, priority INTEGER NOT NULL, "
+        "samesite INTEGER NOT NULL, source_scheme INTEGER NOT NULL, "
+        "source_port INTEGER NOT NULL, last_update_utc INTEGER NOT NULL, "
+        "source_type INTEGER NOT NULL, has_cross_site_ancestor INTEGER NOT NULL)"
+    )
+    # session cookie（tixcraft）
+    conn.execute(
+        "INSERT INTO cookies VALUES (0,'tixcraft.com','','TIXUISID','abc',X'',"
+        "'/',0,1,1,0,0,0,1,0,2,443,0,0,0)"
+    )
+    # session cookie（tixcraft, _csrf）
+    conn.execute(
+        "INSERT INTO cookies VALUES (0,'tixcraft.com','','_csrf','xyz',X'',"
+        "'/',0,1,1,0,0,0,1,0,2,443,0,0,0)"
+    )
+    # persistent cookie（tixcraft, should not change）
+    conn.execute(
+        "INSERT INTO cookies VALUES (0,'.tixcraft.com','','_ga','GA1',X'',"
+        "'/',99999999999,1,0,0,1,1,1,0,2,443,0,0,0)"
+    )
+    # session cookie（non-tixcraft, should not change）
+    conn.execute(
+        "INSERT INTO cookies VALUES (0,'.google.com','','SID','goo',X'',"
+        "'/',0,1,1,0,0,0,1,0,2,443,0,0,0)"
+    )
+    conn.commit()
+    conn.close()
+
+    NodriverEngine._persist_session_cookies_in_db(str(tmp_path))
+
+    conn = sqlite3.connect(str(db_path))
+    cur = conn.cursor()
+    # tixcraft session cookies 應被轉為 persistent
+    cur.execute("SELECT name, is_persistent, has_expires FROM cookies WHERE host_key = 'tixcraft.com'")
+    for name, persistent, has_exp in cur.fetchall():
+        assert persistent == 1, f"{name} should be persistent"
+        assert has_exp == 1, f"{name} should have expires"
+    # non-tixcraft session cookie 不應被動
+    cur.execute("SELECT is_persistent FROM cookies WHERE host_key = '.google.com'")
+    assert cur.fetchone()[0] == 0
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_close_sends_cdp_close_before_stop(monkeypatch):
+    """close() 應先發送 CDP browser.close()，再呼叫 stop()"""
+    engine = NodriverEngine()
+    conn = _FakeConnection()
+    # 使用不存在的 PID，讓 os.kill 直接跳過
+    fake_browser = _FakeBrowserForClose(pid=999999, connection=conn)
+    engine._browser = fake_browser
+
+    sleep_calls = []
+    original_sleep = __import__("asyncio").sleep
+
+    async def fake_sleep(seconds):
+        sleep_calls.append(seconds)
+
+    monkeypatch.setattr("ticket_bot.browser.nodriver_engine.asyncio.sleep", fake_sleep)
+
+    await engine.close()
+
+    # CDP close() 應該被呼叫
+    assert len(conn.sent_commands) >= 1
+    # stop() 應該被呼叫
+    assert fake_browser.stopped
+    # sleep 應該被呼叫（至少 CDP close 後的 2.0s）
+    assert any(s >= 2.0 for s in sleep_calls)
+    # 引擎應清空 browser 參考
+    assert engine._browser is None
+
+
+async def _noop_sleep(_seconds):
+    """不等待的 sleep 替身，避免 monkeypatch 遞迴"""
+    return
+
+
+@pytest.mark.asyncio
+async def test_close_no_sigkill_when_process_exits_after_cdp_close(monkeypatch):
+    """當 CDP close 成功讓 Chrome 退出時，不應發送 SIGKILL"""
+    engine = NodriverEngine()
+    conn = _FakeConnection()
+    # 使用不存在的 PID 模擬「進程已退出」
+    fake_browser = _FakeBrowserForClose(pid=999999, connection=conn)
+    engine._browser = fake_browser
+
+    kill_signals = []
+
+    def fake_kill(pid, sig):
+        kill_signals.append((pid, sig))
+        # 模擬進程不存在
+        raise ProcessLookupError()
+
+    monkeypatch.setattr("ticket_bot.browser.nodriver_engine.os.kill", fake_kill)
+    monkeypatch.setattr("ticket_bot.browser.nodriver_engine.asyncio.sleep", _noop_sleep)
+
+    await engine.close()
+
+    # 不應有 SIGKILL
+    assert all(sig != signal.SIGKILL for _, sig in kill_signals)
+    assert engine._browser is None
+
+
+@pytest.mark.asyncio
+async def test_close_sends_sigterm_then_waits_before_sigkill(monkeypatch):
+    """當進程遲遲不退出時，應 SIGTERM → 等待 → SIGKILL"""
+    engine = NodriverEngine()
+    fake_browser = _FakeBrowserForClose(pid=999999, connection=None)
+    engine._browser = fake_browser
+
+    kill_signals = []
+
+    def fake_kill(pid, sig):
+        kill_signals.append((pid, sig))
+        if sig == 0:
+            # 模擬進程一直活著
+            return
+        # SIGTERM / SIGKILL 都「成功」
+        return
+
+    monkeypatch.setattr("ticket_bot.browser.nodriver_engine.os.kill", fake_kill)
+    monkeypatch.setattr("ticket_bot.browser.nodriver_engine.asyncio.sleep", _noop_sleep)
+
+    await engine.close()
+
+    sent_sigs = [sig for _, sig in kill_signals]
+    # 應先檢查進程存在(sig=0)，再 SIGTERM，再多次 sig=0 檢查，最後 SIGKILL
+    assert signal.SIGTERM in sent_sigs
+    sigkill_idx = next((i for i, s in enumerate(sent_sigs) if s == signal.SIGKILL), None)
+    sigterm_idx = next(i for i, s in enumerate(sent_sigs) if s == signal.SIGTERM)
+    assert sigkill_idx is not None, "進程不退出時應最終 SIGKILL"
+    assert sigkill_idx > sigterm_idx, "SIGKILL 應在 SIGTERM 之後"

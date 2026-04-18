@@ -4,6 +4,7 @@ Target: https://ticket-training.onrender.com
 """
 
 import asyncio
+import argparse
 import time
 
 from playwright.async_api import async_playwright
@@ -11,11 +12,26 @@ from playwright.async_api import async_playwright
 SITE = "https://ticket-training.onrender.com"
 
 
-async def run():
+async def run(
+    *,
+    use_ocr: bool = False,
+    strict_ocr: bool = False,
+    config_path: str = "config.yaml",
+    headless: bool = True,
+):
     start = time.time()
+    solver = None
+
+    if use_ocr:
+        from ticket_bot.captcha.solver import CaptchaSolver
+        from ticket_bot.config import load_config
+
+        cfg = load_config(config_path)
+        solver = CaptchaSolver(cfg.captcha)
+        print(f"[OCR] 啟用辨識引擎: {cfg.captcha.engine}")
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await p.chromium.launch(headless=headless)
         page = await browser.new_page()
 
         # ── Step 1: 直接進入選區頁面（跳過首頁倒數計時模擬）──
@@ -95,6 +111,22 @@ async def run():
             print(f"    → 已選 2 張票 (selector: {selector})")
 
         # 3b. 驗證碼
+        ocr_text = ""
+        ocr_conf = 0.0
+        if solver:
+            captcha_src = await page.evaluate("""
+                () => {
+                    const img = document.querySelector('[id*="captcha"] img, img[id*="captcha"], #captcha-image');
+                    return img?.src || null;
+                }
+            """)
+            if captcha_src:
+                resp = await page.request.get(captcha_src)
+                if resp.ok:
+                    img_bytes = await resp.body()
+                    ocr_text, ocr_conf = solver.solve(img_bytes)
+                    print(f"    → OCR: '{ocr_text}' (conf={ocr_conf:.2f})")
+
         captcha_answer = await page.evaluate("""
             () => {
                 const img = document.querySelector('[id*="captcha"] img, img[id*="captcha"], #captcha-image');
@@ -127,6 +159,10 @@ async def run():
             """)
             print(f"    → 從 API 取得答案: {captcha_answer}")
 
+        fill_text = ocr_text if ocr_text else captcha_answer
+        if strict_ocr and not ocr_text:
+            raise RuntimeError("strict_ocr 啟用，但 OCR 沒有辨識出結果")
+
         # 找驗證碼 input 並填入
         captcha_input = form_info['inputs']
         captcha_selector = None
@@ -141,8 +177,8 @@ async def run():
                     captcha_selector = f"#{inp['id']}" if inp['id'] else "input[type=text]"
                     break
 
-        if captcha_selector and captcha_answer:
-            await page.fill(captcha_selector, captcha_answer)
+        if captcha_selector and fill_text:
+            await page.fill(captcha_selector, fill_text)
             print(f"    → 驗證碼已填入 (selector: {captcha_selector})")
 
         # 3c. 勾選同意條款
@@ -171,6 +207,8 @@ async def run():
         try:
             await page.wait_for_url("**/finish**", timeout=5000)
         except Exception:
+            if strict_ocr:
+                raise RuntimeError("strict_ocr 驗證失敗：OCR 答案未通過")
             print("    → 第一次送出失敗，重試...")
             captcha_answer = await page.evaluate("""
                 async () => {
@@ -200,4 +238,18 @@ async def run():
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    parser = argparse.ArgumentParser(description="practice site flow test")
+    parser.add_argument("--config", default="config.yaml", help="設定檔路徑")
+    parser.add_argument("--use-ocr", action="store_true", help="使用 ticket_bot OCR solver")
+    parser.add_argument("--strict-ocr", action="store_true", help="只允許 OCR 作答（不 fallback）")
+    parser.add_argument("--headed", action="store_true", help="顯示瀏覽器視窗")
+    args = parser.parse_args()
+
+    asyncio.run(
+        run(
+            use_ocr=args.use_ocr,
+            strict_ocr=args.strict_ocr,
+            config_path=args.config,
+            headless=not args.headed,
+        )
+    )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 from typing import Any
 
@@ -13,6 +14,10 @@ import nodriver as uc
 from ticket_bot.browser.base import BrowserEngine, ElementHandle, PageWrapper
 
 logger = logging.getLogger(__name__)
+_RETRYABLE_STARTUP_ERRORS = (
+    "Failed to connect to browser",
+    "Connection refused",
+)
 
 # ── 反偵測 stealth 腳本 ──────────────────────────────────────
 STEALTH_JS = """
@@ -96,7 +101,11 @@ class NodriverPage(PageWrapper):
         self._page = page
 
     async def goto(self, url: str) -> None:
-        await self._page.get(url)
+        timeout_sec = float(os.getenv("NODRIVER_GOTO_TIMEOUT", "12"))
+        try:
+            await asyncio.wait_for(self._page.get(url), timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            logger.warning("NoDriver 導航逾時 (%.1fs): %s，改為繼續後續流程", timeout_sec, url)
 
     async def current_url(self) -> str:
         result = await self.evaluate("window.location.href")
@@ -150,10 +159,39 @@ class NodriverPage(PageWrapper):
         return str(result)
 
     async def get_all_cookies(self) -> list[dict]:
-        import nodriver.cdp.network as cdp_net
-        cookies = await self._page.send(cdp_net.get_all_cookies())
-        return [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path,
-                 "httpOnly": c.http_only, "secure": c.secure} for c in cookies]
+        # NOTE: nodriver 的 CDP Cookie 反序列化對新版 Chromium 不相容（sameParty 等欄位導致卡住），
+        # 只能用 document.cookie（不含 HttpOnly）。
+        # HttpOnly cookies (TIXUISID 等) 無法透過此方法取得。
+        pairs = await self.evaluate("""
+            (() => {
+                const raw = document.cookie || '';
+                if (!raw.trim()) return [];
+                return raw.split(';').map(s => {
+                    const idx = s.indexOf('=');
+                    if (idx < 0) return null;
+                    const name = s.slice(0, idx).trim();
+                    const value = s.slice(idx + 1).trim();
+                    if (!name) return null;
+                    return { name, value };
+                }).filter(Boolean);
+            })()
+        """)
+        host = await self.evaluate("location.hostname") or "tixcraft.com"
+        is_https = bool(await self.evaluate("location.protocol === 'https:'"))
+        if not isinstance(pairs, list):
+            return []
+        return [
+            {
+                "name": str(item.get("name", "")),
+                "value": str(item.get("value", "")),
+                "domain": str(host),
+                "path": "/",
+                "httpOnly": False,
+                "secure": is_https,
+            }
+            for item in pairs
+            if isinstance(item, dict) and item.get("name")
+        ]
 
     async def set_cookies(self, cookies: list[dict]) -> None:
         """透過 CDP Network.setCookie 設定 cookies"""
@@ -185,13 +223,12 @@ class NodriverPage(PageWrapper):
 
     async def block_urls(self, patterns: list[str]) -> None:
         """透過 CDP Network.setBlockedURLs 封鎖追蹤/廣告資源"""
-        try:
-            import nodriver.cdp.network as cdp_net
-            await self._page.send(cdp_net.enable())
-            await self._page.send(cdp_net.set_blocked_ur_ls(urls=patterns))
-            logger.info("已封鎖 %d 個追蹤資源 URL pattern", len(patterns))
-        except Exception as e:
-            logger.warning("封鎖追蹤資源失敗: %s", e)
+        # NOTE:
+        # 新版 Chromium 網路事件欄位（如 sameParty / privateNetworkRequestPolicy）
+        # 目前會讓 nodriver 的事件解析大量噴錯並造成流程卡頓。
+        # 先暫時停用 URL blocking，優先確保搶票主流程可用。
+        if patterns:
+            logger.info("略過封鎖追蹤資源（nodriver CDP schema 相容性問題）")
 
     def on_response_callback(self, url_pattern: str, callback: callable) -> None:
         import re
@@ -361,6 +398,46 @@ class NodriverEngine(BrowserEngine):
 
     def __init__(self):
         self._browser: uc.Browser | None = None
+        self._user_data_dir: str = ""
+
+    @staticmethod
+    def _cleanup_profile_locks(user_data_dir: str) -> None:
+        if not user_data_dir:
+            return
+        import pathlib
+
+        for lock in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            lock_file = pathlib.Path(user_data_dir) / lock
+            if lock_file.exists() or lock_file.is_symlink():
+                lock_file.unlink(missing_ok=True)
+                logger.debug("已清理殘留 lock: %s", lock_file)
+
+    @staticmethod
+    def _force_session_restore(user_data_dir: str) -> None:
+        """讓 Chrome 恢復 session cookie（TIXUISID 等）。
+
+        tixcraft 的登入 cookie 是 session cookie，瀏覽器正常關閉後會被清除。
+        將 exit_type 設為 Crashed，Chrome 會認為上次非正常關閉而保留 session cookie。
+        """
+        if not user_data_dir:
+            return
+        import pathlib
+        prefs_path = pathlib.Path(user_data_dir) / "Default" / "Preferences"
+        if not prefs_path.exists():
+            return
+        try:
+            prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+            prefs.setdefault("profile", {})["exit_type"] = "Crashed"
+            prefs["profile"]["exited_cleanly"] = False
+            prefs_path.write_text(json.dumps(prefs), encoding="utf-8")
+            logger.debug("已設定 session restore（保留 session cookie）")
+        except Exception as e:
+            logger.debug("設定 session restore 失敗: %s", e)
+
+    @staticmethod
+    def _is_retryable_start_error(err: Exception) -> bool:
+        text = str(err)
+        return any(token in text for token in _RETRYABLE_STARTUP_ERRORS)
 
     async def launch(
         self,
@@ -404,33 +481,43 @@ class NodriverEngine(BrowserEngine):
         )
         if user_data_dir:
             kwargs["user_data_dir"] = user_data_dir
-            # 清理 Chrome profile lock（上次 crash 可能殘留）
-            import pathlib
-            for lock in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-                lock_file = pathlib.Path(user_data_dir) / lock
-                if lock_file.exists() or lock_file.is_symlink():
-                    lock_file.unlink(missing_ok=True)
-                    logger.debug("已清理殘留 lock: %s", lock_file)
         if executable_path:
             kwargs["browser_executable_path"] = executable_path
 
-        try:
-            self._browser = await uc.start(**kwargs)
-        except FileNotFoundError:
-            raise FileNotFoundError(
-                "找不到 Chrome/Chromium。請安裝 Chrome 或在 config.yaml 設定 "
-                "browser.executable_path 指向瀏覽器執行檔路徑。\n"
-                "macOS: brew install --cask google-chrome"
-            )
-        except Exception as e:
-            # 連線失敗時確保清理殘留的瀏覽器進程
-            if self._browser:
-                try:
-                    self._browser.stop()
-                except Exception:
-                    pass
-                self._browser = None
-            raise RuntimeError(f"瀏覽器啟動失敗：{e}") from e
+        max_attempts = max(1, int(os.getenv("BROWSER_NODRIVER_START_RETRIES", "3")))
+        for attempt in range(1, max_attempts + 1):
+            self._cleanup_profile_locks(user_data_dir)
+            self._force_session_restore(user_data_dir)
+            try:
+                self._browser = await uc.start(**kwargs)
+                self._user_data_dir = user_data_dir
+                break
+            except FileNotFoundError:
+                raise FileNotFoundError(
+                    "找不到 Chrome/Chromium。請安裝 Chrome 或在 config.yaml 設定 "
+                    "browser.executable_path 指向瀏覽器執行檔路徑。\n"
+                    "macOS: brew install --cask google-chrome"
+                )
+            except Exception as e:
+                if self._browser:
+                    try:
+                        self._browser.stop()
+                    except Exception:
+                        pass
+                    self._browser = None
+
+                retryable = self._is_retryable_start_error(e)
+                if (not retryable) or attempt >= max_attempts:
+                    raise RuntimeError(f"瀏覽器啟動失敗：{e}") from e
+
+                delay = float(attempt)
+                logger.warning(
+                    "NoDriver 啟動連線失敗，%.1f 秒後重試 (%d/%d)",
+                    delay,
+                    attempt,
+                    max_attempts,
+                )
+                await asyncio.sleep(delay)
         logger.info("NoDriver 瀏覽器啟動完成")
 
     async def new_page(self, url: str = "") -> PageWrapper:
@@ -451,21 +538,107 @@ class NodriverEngine(BrowserEngine):
         except Exception as e:
             logger.debug("stealth 注入失敗: %s", e)
 
+    @staticmethod
+    def _persist_session_cookies_in_db(user_data_dir: str) -> None:
+        """在瀏覽器關閉後，直接修改 Cookies SQLite DB，
+        將 tixcraft session cookie 轉為 persistent cookie。
+
+        tixcraft 登入 cookie（TIXUISID、_csrf 等）是 session cookie，
+        Chrome 正常關閉時會從 DB 刪除。這裡在 Chrome 退出後直接改 DB，
+        設定 is_persistent=1 + expires_utc（30 天後），下次啟動不會被清。
+        """
+        if not user_data_dir:
+            return
+        import pathlib
+        import sqlite3
+        import time
+
+        cookies_path = pathlib.Path(user_data_dir) / "Default" / "Cookies"
+        if not cookies_path.exists():
+            return
+        try:
+            # Chrome epoch: microseconds since 1601-01-01
+            # = (unix_timestamp + 11644473600) * 1_000_000
+            future_unix = time.time() + 30 * 24 * 3600
+            chrome_expires = int((future_unix + 11644473600) * 1_000_000)
+
+            conn = sqlite3.connect(str(cookies_path))
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE cookies "
+                "SET is_persistent = 1, has_expires = 1, expires_utc = ? "
+                "WHERE host_key LIKE '%tixcraft%' AND is_persistent = 0",
+                (chrome_expires,),
+            )
+            updated = cur.rowcount
+            conn.commit()
+            conn.close()
+            if updated:
+                logger.info("已將 %d 個 tixcraft session cookie 轉為 persistent（SQLite 直改）", updated)
+        except Exception as e:
+            logger.warning("直改 Cookies DB 失敗: %s", e)
+
     async def close(self) -> None:
         if self._browser:
             pid = getattr(self._browser, '_process_pid', None)
+            # 壓掉 nodriver 背景任務在 Chrome 退出後拋出的 ConnectionRefusedError
+            loop = asyncio.get_event_loop()
+            _orig_handler = loop.get_exception_handler()
+
+            def _suppress_conn_refused(loop, context):
+                exc = context.get("exception")
+                if isinstance(exc, (ConnectionRefusedError, OSError)):
+                    return  # 靜默忽略
+                if _orig_handler:
+                    _orig_handler(loop, context)
+                else:
+                    loop.default_exception_handler(context)
+
+            loop.set_exception_handler(_suppress_conn_refused)
+            # 先透過 CDP 請求瀏覽器自行關閉（最優雅，確保資料寫入磁碟）
+            try:
+                if self._browser.connection:
+                    import nodriver.cdp.browser as cdp_browser
+                    await self._browser.connection.send(cdp_browser.close())
+                    await asyncio.sleep(2.0)
+            except Exception:
+                pass
             try:
                 self._browser.stop()
             except Exception:
                 pass
-            # 確保 chromium 主進程被殺（stop 可能不夠）
+            # 確保 chromium 主進程已退出 —— 先 SIGTERM，再 SIGKILL
             if pid:
+                import signal
+                # 檢查進程是否還在（CDP close 可能已經結束它）
                 try:
-                    import os
-                    import signal
-                    os.kill(pid, signal.SIGKILL)
-                    logger.debug("已強制殺 chromium PID %d", pid)
+                    os.kill(pid, 0)
                 except (OSError, ProcessLookupError):
-                    pass
+                    pid = None
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        logger.debug("已發送 SIGTERM 至 chromium PID %d", pid)
+                    except (OSError, ProcessLookupError):
+                        pid = None
+                if pid:
+                    # 給 Chrome 最多 3 秒完成清理
+                    for _ in range(6):
+                        await asyncio.sleep(0.5)
+                        try:
+                            os.kill(pid, 0)
+                        except (OSError, ProcessLookupError):
+                            break
+                    else:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                            logger.debug("SIGTERM 超時，已強制殺 chromium PID %d", pid)
+                        except (OSError, ProcessLookupError):
+                            pass
             self._browser = None
+            # 瀏覽器已完全退出，現在安全地修改 Cookies DB
+            # 將 tixcraft session cookies 轉為 persistent，避免下次啟動被清除
+            self._persist_session_cookies_in_db(self._user_data_dir)
+            # 還原原始 exception handler
+            loop.set_exception_handler(_orig_handler)
             logger.info("NoDriver 瀏覽器已關閉")

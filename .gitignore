@@ -25,6 +25,7 @@ build/
 .idea/
 *.swp
 *.swo
+.claude
 
 # OS
 .DS_Store
@@ -54,8 +55,7 @@ captcha_samples/
 captcha_training_data/samples/
 captcha_training_data/tixcraft_samples/
 model/*.pth
-models/deep-text-recognition-benchmark/
-models/gemma-4-E2B-it/
+models/
 
 # 設定檔（含個人路徑與 chat_id）
 config.yaml
@@ -72,5 +72,7 @@ scratch/
 data/
 model/*.onnx.data
 model/charset.json
+model/*.bak.onnx
+model/*.bak.json
 ticket-filter/
 ticket-bot2/
