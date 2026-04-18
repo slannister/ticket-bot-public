@@ -195,21 +195,6 @@ def test_load_config_captcha_collect_env(tmp_path, monkeypatch):
     assert cfg.captcha.collect_dir == "/tmp/captcha_samples"
 
 
-def test_load_config_captcha_gemma_env(tmp_path, monkeypatch):
-    """captcha gemma_hf 參數可由環境變數覆蓋"""
-    (tmp_path / "config.yaml").write_text("events: []\n", encoding="utf-8")
-    (tmp_path / ".env").write_text("", encoding="utf-8")
-
-    monkeypatch.setenv("CAPTCHA_GEMMA_HF_MODEL_ID", "google/gemma-4-E2B-it")
-    monkeypatch.setenv("CAPTCHA_GEMMA_HF_LOCAL_DIR", "/tmp/gemma-4-E2B-it")
-    monkeypatch.setenv("CAPTCHA_GEMMA_HF_MAX_NEW_TOKENS", "24")
-    cfg = load_config(str(tmp_path / "config.yaml"), str(tmp_path / ".env"))
-
-    assert cfg.captcha.gemma_hf_model_id == "google/gemma-4-E2B-it"
-    assert cfg.captcha.gemma_hf_local_dir == "/tmp/gemma-4-E2B-it"
-    assert cfg.captcha.gemma_hf_max_new_tokens == 24
-
-
 def test_load_config_trace_env(tmp_path, monkeypatch):
     """trace 可由環境變數啟用/覆蓋"""
     (tmp_path / "config.yaml").write_text("events: []\n", encoding="utf-8")

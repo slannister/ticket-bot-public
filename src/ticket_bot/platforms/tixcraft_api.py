@@ -244,7 +244,9 @@ class TixcraftApiBot(TixcraftBot):
 
     @staticmethod
     def _watch_sleep_seconds(interval: float, target_count: int) -> float:
-        return interval
+        if target_count <= 1:
+            return interval
+        return max(0.5, interval / target_count)
 
     def _record_watch_hit(self, status_code: int, latency_ms: float) -> None:
         """記錄 watch 單次請求結果"""

@@ -47,11 +47,6 @@ class CaptchaConfig:
     custom_model_path: str = ""     # 自訓練 ONNX 模型路徑
     custom_charset_path: str = ""   # 自訓練模型字元集路徑
     collect_dir: str = ""           # 驗證碼收集目錄（訓練用）
-    clova_repo_path: str = "./models/deep-text-recognition-benchmark"
-    clova_model_path: str = "./models/deep-text-recognition-benchmark/weights/TPS-ResNet-BiLSTM-Attn.pth"
-    gemma_hf_model_id: str = "google/gemma-4-E2B-it"
-    gemma_hf_local_dir: str = "./models/gemma-4-E2B-it"
-    gemma_hf_max_new_tokens: int = 16
 
 
 @dataclass
@@ -168,11 +163,6 @@ DEPLOYMENT_PROFILE_PRESETS = {
             "custom_model_path": "model/captcha_model.onnx",
             "custom_charset_path": "model/charset.json",
             "collect_dir": "./captcha_samples",
-            "clova_repo_path": "./models/deep-text-recognition-benchmark",
-            "clova_model_path": "./models/deep-text-recognition-benchmark/weights/TPS-ResNet-BiLSTM-Attn.pth",
-            "gemma_hf_model_id": "google/gemma-4-E2B-it",
-            "gemma_hf_local_dir": "./models/gemma-4-E2B-it",
-            "gemma_hf_max_new_tokens": 16,
         },
         "notifications": {
             "telegram": {"enabled": True},
@@ -209,11 +199,6 @@ DEPLOYMENT_PROFILE_PRESETS = {
             "custom_model_path": "model/captcha_model.onnx",
             "custom_charset_path": "model/charset.json",
             "collect_dir": "",
-            "clova_repo_path": "./models/deep-text-recognition-benchmark",
-            "clova_model_path": "./models/deep-text-recognition-benchmark/weights/TPS-ResNet-BiLSTM-Attn.pth",
-            "gemma_hf_model_id": "google/gemma-4-E2B-it",
-            "gemma_hf_local_dir": "./models/gemma-4-E2B-it",
-            "gemma_hf_max_new_tokens": 16,
         },
         "notifications": {
             "telegram": {"enabled": True},
@@ -250,11 +235,6 @@ DEPLOYMENT_PROFILE_PRESETS = {
             "custom_model_path": "model/captcha_model.onnx",
             "custom_charset_path": "model/charset.json",
             "collect_dir": "",
-            "clova_repo_path": "./models/deep-text-recognition-benchmark",
-            "clova_model_path": "./models/deep-text-recognition-benchmark/weights/TPS-ResNet-BiLSTM-Attn.pth",
-            "gemma_hf_model_id": "google/gemma-4-E2B-it",
-            "gemma_hf_local_dir": "./models/gemma-4-E2B-it",
-            "gemma_hf_max_new_tokens": 16,
         },
         "notifications": {
             "telegram": {"enabled": False},
@@ -336,23 +316,18 @@ def load_config(config_path: str = "config.yaml", env_path: str = ".env") -> App
     captcha_raw = _deep_merge(profile_preset.get("captcha", {}), raw.get("captcha", {}))
     if os.getenv("CAPTCHA_ENGINE"):
         captcha_raw["engine"] = os.getenv("CAPTCHA_ENGINE")
-    if os.getenv("CAPTCHA_CLOVA_REPO_PATH"):
-        captcha_raw["clova_repo_path"] = os.getenv("CAPTCHA_CLOVA_REPO_PATH")
-    if os.getenv("CAPTCHA_CLOVA_MODEL_PATH"):
-        captcha_raw["clova_model_path"] = os.getenv("CAPTCHA_CLOVA_MODEL_PATH")
-    if os.getenv("CAPTCHA_GEMMA_HF_MODEL_ID"):
-        captcha_raw["gemma_hf_model_id"] = os.getenv("CAPTCHA_GEMMA_HF_MODEL_ID")
-    if os.getenv("CAPTCHA_GEMMA_HF_LOCAL_DIR"):
-        captcha_raw["gemma_hf_local_dir"] = os.getenv("CAPTCHA_GEMMA_HF_LOCAL_DIR")
-    if os.getenv("CAPTCHA_GEMMA_HF_MAX_NEW_TOKENS"):
-        try:
-            captcha_raw["gemma_hf_max_new_tokens"] = int(os.getenv("CAPTCHA_GEMMA_HF_MAX_NEW_TOKENS", "16"))
-        except ValueError:
-            pass
     if os.getenv("CAPTCHA_COLLECT_DIR"):
         captcha_raw["collect_dir"] = os.getenv("CAPTCHA_COLLECT_DIR")
     elif os.getenv("CAPTCHA_COLLECT_ENABLED", "").lower() == "true" and not captcha_raw.get("collect_dir"):
         captcha_raw["collect_dir"] = "./captcha_samples"
+    for deprecated_key in (
+        "clova_repo_path",
+        "clova_model_path",
+        "gemma_hf_model_id",
+        "gemma_hf_local_dir",
+        "gemma_hf_max_new_tokens",
+    ):
+        captcha_raw.pop(deprecated_key, None)
     captcha = CaptchaConfig(**captcha_raw)
 
     # 解析 KKTIX autofill（先走 YAML，避免把個資硬編碼進程式）
