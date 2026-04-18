@@ -70,9 +70,11 @@ scratch/
 
 # 公開版不應直接帶出的本機資料
 data/
+model/*.onnx
 model/*.onnx.data
 model/charset.json
 model/*.bak.onnx
 model/*.bak.json
 ticket-filter/
 ticket-bot2/
+*.png
