@@ -56,3 +56,23 @@ def test_english_logout_text_also_recognized():
     <a href="/login">Sign In</a>
     """
     assert detect_login_required(html, "https://tixcraft.com/") is False
+
+
+def test_sign_in_text_with_route_without_href_is_required():
+    html = """
+    <button class="nav-sign-in">Sign In</button>
+    <script>
+      window.loginPath = "/login/google";
+    </script>
+    """
+    assert detect_login_required(html, "https://tixcraft.com/activity/game/26_demo") is True
+
+
+def test_sign_in_text_with_social_login_markers_is_required():
+    html = """
+    <div>Use your social network account to sign in!</div>
+    <button>facebook</button>
+    <button>google</button>
+    <span>Sign In</span>
+    """
+    assert detect_login_required(html, "https://tixcraft.com/") is True

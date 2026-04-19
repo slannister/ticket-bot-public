@@ -253,7 +253,16 @@ def detect_login_required(html: str, url: str = "") -> bool:
         return False
     if re.search(r'>\s*(?:登出|Sign Out|Logout)\s*<', html):
         return False
-    # 未登入時，導覽列同時有：① href 指向 login 的連結，② "Sign In" 或 "會員登入" 作為標籤文字。
+    # 未登入時，常見訊號：
+    # 1) 導覽列 login 連結 + "Sign In/會員登入"
+    # 2) login 透過 JS route/data-* 注入，HTML 可能沒有 href 但仍有 /login 路徑字串
+    # 3) 明確社群登入頁訊號（facebook/google + sign in 提示）
     has_login_href = bool(re.search(r'href=["\'][^"\']*login', html, re.IGNORECASE))
+    has_login_route = bool(re.search(r'/(?:login|sign[_-]?in)\b', html, re.IGNORECASE))
     has_login_text = bool(re.search(r'>\s*(?:Sign In|會員登入)\s*<', html))
-    return has_login_href and has_login_text
+    has_social_login = bool(re.search(r'(?:social network account to sign in|facebook|google)', html, re.IGNORECASE))
+    if has_login_text and (has_login_href or has_login_route):
+        return True
+    if has_login_text and has_social_login:
+        return True
+    return False

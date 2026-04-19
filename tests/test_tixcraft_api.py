@@ -34,7 +34,7 @@ def test_load_cookies_from_json_preserves_browser_values(tmp_path, monkeypatch):
 
     assert merged["__cflb"] == "browser-cflb"
     assert merged["BID"] == "browser-bid"
-    assert merged["eps_sid"] == "json-eps"
+    assert "eps_sid" not in merged
     assert "_csrf" not in merged
 
 
@@ -45,8 +45,8 @@ async def test_init_http_merges_exported_cookies_even_when_browser_cookie_count_
     monkeypatch.chdir(tmp_path)
     (tmp_path / "tixcraft_cookies.json").write_text(
         """[
-  {"name": "eps_sid", "value": "json-eps"},
-  {"name": "__cflb", "value": "json-cflb"}
+  {"name": "__cflb", "value": "json-cflb"},
+  {"name": "__cfwaitingroom", "value": "json-wr"}
 ]""",
         encoding="utf-8",
     )
@@ -87,10 +87,351 @@ async def test_init_http_merges_exported_cookies_even_when_browser_cookie_count_
 
     await bot._init_http()
 
-    assert bot._http.cookies["eps_sid"] == "json-eps"
     assert bot._http.cookies["__cflb"] == "json-cflb"
+    assert bot._http.cookies["__cfwaitingroom"] == "json-wr"
     assert len(bot._http.cookies) == 31
-    assert {cookie["name"] for cookie in bot.page.synced} == {"eps_sid", "__cflb"}
+    assert {cookie["name"] for cookie in bot.page.synced} == {"__cflb", "__cfwaitingroom"}
+
+
+@pytest.mark.asyncio
+async def test_init_http_skips_loading_sensitive_auth_cookie_from_json_fallback(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tixcraft_cookies.json").write_text(
+        """[
+  {"name": "TIXUISID", "value": "json-session"},
+  {"name": "__cflb", "value": "json-cflb"}
+]""",
+        encoding="utf-8",
+    )
+
+    class FakePage:
+        def __init__(self):
+            self.synced = []
+
+        async def get_all_cookies(self):
+            return [{"name": "cf_clearance", "value": "browser-cf"}]
+
+        async def set_cookies(self, cookies):
+            self.synced.extend(cookies)
+
+        async def evaluate(self, expression):
+            assert expression == "navigator.userAgent"
+            return "Mozilla/5.0 Test"
+
+    class FakeAsyncSession:
+        def __init__(self, **kwargs):
+            self.cookies = kwargs["cookies"]
+
+    monkeypatch.setattr(
+        "ticket_bot.platforms.tixcraft_api.curl_requests.AsyncSession",
+        FakeAsyncSession,
+    )
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+
+    await bot._init_http()
+
+    assert "TIXUISID" not in bot._http.cookies
+    assert bot._http.cookies["__cflb"] == "json-cflb"
+    assert {cookie["name"] for cookie in bot.page.synced} == {"__cflb"}
+
+
+@pytest.mark.asyncio
+async def test_sync_cookies_to_browser_skips_sensitive_auth_cookies():
+    class FakePage:
+        def __init__(self):
+            self.synced = []
+
+        async def set_cookies(self, cookies):
+            self.synced.extend(cookies)
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    bot._http = SimpleNamespace(
+        cookies={
+            "TIXUISID": "stale",
+            "BID": "stale-bid",
+            "eps_sid": "stale-eps",
+            "_csrf": "csrf-new",
+            "__cflb": "edge",
+        }
+    )
+
+    await bot._sync_cookies_to_browser()
+
+    assert {cookie["name"] for cookie in bot.page.synced} == {"__cflb"}
+
+
+@pytest.mark.asyncio
+async def test_snapshot_and_restore_browser_auth_cookies():
+    class FakePage:
+        def __init__(self):
+            self.synced = []
+
+        async def get_all_cookies(self):
+            return [
+                {"name": "TIXUISID", "value": "sid-1"},
+                {"name": "_csrf", "value": "csrf-1"},
+                {"name": "__cflb", "value": "edge-1"},
+            ]
+
+        async def set_cookies(self, cookies):
+            self.synced.extend(cookies)
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+
+    snapshot = await bot._snapshot_browser_auth_cookies()
+    await bot._restore_browser_auth_cookies(snapshot)
+
+    assert snapshot == {"TIXUISID": "sid-1", "_csrf": "csrf-1"}
+    assert {cookie["name"] for cookie in bot.page.synced} == {"TIXUISID", "_csrf"}
+
+
+@pytest.mark.asyncio
+async def test_fill_ticket_form_api_restores_auth_snapshot_when_redirected_to_login(monkeypatch):
+    class FakePage:
+        def __init__(self):
+            self.synced = []
+            self.url = "https://tixcraft.com/ticket/order"
+
+        async def get_all_cookies(self):
+            return [
+                {"name": "TIXUISID", "value": "sid-before"},
+                {"name": "_csrf", "value": "csrf-before"},
+                {"name": "__cflb", "value": "edge-before"},
+            ]
+
+        async def set_cookies(self, cookies):
+            self.synced.extend(cookies)
+
+        async def goto(self, url):
+            self.url = url
+
+        async def sleep(self, _seconds):
+            return None
+
+        async def current_url(self):
+            return self.url
+
+    class FakeResp:
+        def __init__(self, *, text="", status_code=200, headers=None, url="https://tixcraft.com/ticket/ticket/demo"):
+            self.text = text
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.url = url
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="checkout"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    bot._http = SimpleNamespace(cookies={"__cflb": "edge-from-api"})
+
+    ticket_html = """
+    <form>
+      <input type="hidden" name="_csrf" value="token-1" />
+      <select name="TicketForm[ticketPrice][0]">
+        <option value="0">0</option>
+        <option value="1">1</option>
+      </select>
+    </form>
+    """
+
+    async def fake_api_get(_url, referer="", follow_redirects=False):
+        return FakeResp(text=ticket_html, status_code=200, url="https://tixcraft.com/ticket/ticket/demo")
+
+    async def fake_api_post(_url, _data, referer=""):
+        return FakeResp(status_code=302, headers={"Location": "/ticket/order"})
+
+    async def fake_solve_captcha(_referer_url):
+        return "abcd"
+
+    async def fake_handle_order():
+        bot.page.url = "https://tixcraft.com/login"
+
+    async def fake_write_checkout_relay(_checkout_url):
+        return None
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(bot, "_api_post", fake_api_post)
+    monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
+    monkeypatch.setattr(bot, "_handle_order", fake_handle_order)
+    monkeypatch.setattr(bot, "_write_checkout_relay", fake_write_checkout_relay)
+
+    ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
+
+    assert ok is False
+    assert "被導到登入頁" in bot.last_error
+    synced_names = [cookie["name"] for cookie in bot.page.synced]
+    assert "__cflb" in synced_names
+    assert "TIXUISID" in synced_names
+    assert "_csrf" in synced_names
+
+
+@pytest.mark.asyncio
+async def test_close_restores_auth_cookie_baseline_when_current_page_requires_login():
+    class FakePage:
+        def __init__(self):
+            self.synced = []
+            self.url = "https://tixcraft.com/login"
+
+        async def set_cookies(self, cookies):
+            self.synced.extend(cookies)
+
+        async def current_url(self):
+            return self.url
+
+        async def evaluate(self, expression):
+            if expression == "document.documentElement.outerHTML":
+                return '<nav><a href="/login">會員登入</a></nav>'
+            return None
+
+    class FakeHttp:
+        def __init__(self):
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="checkout"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    bot._http = FakeHttp()
+    bot._auth_cookie_baseline = {"TIXUISID": "sid-base", "_csrf": "csrf-base"}
+
+    await bot.close()
+
+    assert bot._http is None
+    assert {cookie["name"] for cookie in bot.page.synced} == {"TIXUISID", "_csrf"}
+
+
+@pytest.mark.asyncio
+async def test_fill_ticket_form_revalidates_login_on_api_login_error(monkeypatch):
+    class FakePage:
+        async def current_url(self):
+            return "https://tixcraft.com/ticket/ticket/26_itzy/1/1"
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="checkout"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+
+    called = {"gate": 0, "fallback": 0}
+
+    async def fake_fill_ticket_form_api(_url: str):
+        bot.last_error = "步驟4 Sit tight：被導到登入頁 (https://tixcraft.com/login)"
+        return False
+
+    async def fake_ensure_login_gate(timeout: float = 120.0):
+        called["gate"] += 1
+
+    async def forbidden_fallback(*_args, **_kwargs):
+        called["fallback"] += 1
+        raise AssertionError("should not fallback to browser ticket form on login error")
+
+    monkeypatch.setattr(bot, "_fill_ticket_form_api", fake_fill_ticket_form_api)
+    monkeypatch.setattr(bot, "ensure_login_gate", fake_ensure_login_gate)
+    monkeypatch.setattr("ticket_bot.platforms.tixcraft.TixcraftBot._fill_ticket_form", forbidden_fallback)
+
+    await bot._fill_ticket_form()
+
+    assert called["gate"] == 1
+    assert called["fallback"] == 0
+
+
+@pytest.mark.asyncio
+async def test_full_run_uses_ensure_login_gate(monkeypatch):
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full", pre_warm=False),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+
+    called = {"gate": 0}
+
+    async def fake_start_browser():
+        return None
+
+    async def fake_open_page(_url: str):
+        return None
+
+    async def fake_is_login_required(_url: str = ""):
+        return False
+
+    async def fake_ensure_login_gate(timeout: float = 120.0):
+        called["gate"] += 1
+
+    async def fake_wait_for_browser_session_ready(timeout: float = 20.0):
+        return None
+
+    async def fake_init_http():
+        return None
+
+    async def fake_api_loop():
+        return True
+
+    monkeypatch.setattr(bot, "start_browser", fake_start_browser)
+    monkeypatch.setattr(bot, "_open_page", fake_open_page)
+    monkeypatch.setattr(bot, "_is_login_required", fake_is_login_required)
+    monkeypatch.setattr(bot, "ensure_login_gate", fake_ensure_login_gate)
+    monkeypatch.setattr(bot, "_wait_for_browser_session_ready", fake_wait_for_browser_session_ready)
+    monkeypatch.setattr(bot, "_init_http", fake_init_http)
+    monkeypatch.setattr(bot, "_api_loop", fake_api_loop)
+
+    ok = await bot.run()
+
+    assert ok is True
+    assert called["gate"] == 1
+
+
+@pytest.mark.asyncio
+async def test_full_watch_uses_ensure_login_gate(monkeypatch):
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full", pre_warm=False),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+
+    called = {"gate": 0}
+
+    async def fake_start_browser():
+        return None
+
+    async def fake_is_login_required(_url: str = ""):
+        return False
+
+    async def fake_ensure_login_gate(timeout: float = 120.0):
+        called["gate"] += 1
+        raise RuntimeError("stop-after-gate")
+
+    monkeypatch.setattr(bot, "start_browser", fake_start_browser)
+    monkeypatch.setattr(bot, "_is_login_required", fake_is_login_required)
+    monkeypatch.setattr(bot, "ensure_login_gate", fake_ensure_login_gate)
+
+    with pytest.raises(RuntimeError, match="stop-after-gate"):
+        await bot.watch(interval=0.5)
+
+    assert called["gate"] == 1
 
 
 @pytest.mark.asyncio
@@ -142,7 +483,8 @@ async def test_init_http_uses_session_cookie_file_when_provided(tmp_path, monkey
     monkeypatch.chdir(tmp_path)
     (tmp_path / "cookies_a.json").write_text(
         """[
-  {"name": "eps_sid", "value": "json-eps"}
+  {"name": "eps_sid", "value": "json-eps"},
+  {"name": "__cflb", "value": "json-cflb"}
 ]""",
         encoding="utf-8",
     )
@@ -181,7 +523,8 @@ async def test_init_http_uses_session_cookie_file_when_provided(tmp_path, monkey
 
     await bot._init_http()
 
-    assert bot._http.cookies["eps_sid"] == "json-eps"
+    assert "eps_sid" not in bot._http.cookies
+    assert bot._http.cookies["__cflb"] == "json-cflb"
 
 
 @pytest.mark.asyncio

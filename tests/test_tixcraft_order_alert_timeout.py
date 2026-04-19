@@ -62,3 +62,27 @@ async def test_read_order_alerts_timeout_does_not_hang(monkeypatch):
 
     assert alerts == []
     assert elapsed < 0.4
+
+
+def test_classify_order_message_ignores_site_notice(monkeypatch):
+    bot = _make_bot(monkeypatch)
+
+    kind = bot._classify_order_message("請慎防詐騙，切勿相信來路不明的客服通知")
+
+    assert kind == "notice"
+
+
+def test_classify_order_message_detects_required_selection_error(monkeypatch):
+    bot = _make_bot(monkeypatch)
+
+    kind = bot._classify_order_message("請先選擇配送方式與付款方式")
+
+    assert kind == "error"
+
+
+def test_classify_order_message_detects_captcha_error(monkeypatch):
+    bot = _make_bot(monkeypatch)
+
+    kind = bot._classify_order_message("您所輸入的驗證碼不正確，請重新輸入")
+
+    assert kind == "error"

@@ -39,6 +39,8 @@ MAX_FORBIDDEN_BACKOFF = 8.0
 BLOCKED_STATUS_CODES = (401, 403)
 SESSION_FAILOVER_BLOCK_STREAK = 20
 SESSION_FAILOVER_PROXY_ERROR_STREAK = 3
+# 這些 cookie 直接決定登入態；API 模式不得覆寫瀏覽器既有值，避免污染 chrome_profile。
+SENSITIVE_BROWSER_AUTH_COOKIES = {"TIXUISID", "BID", "eps_sid", "_csrf"}
 
 
 class LoginExpiredError(RuntimeError):
@@ -82,6 +84,8 @@ class TixcraftApiBot(TixcraftBot):
         # ── watch 統計 ──
         self._watch_stats: dict[str, dict] = {}  # key=interval, value={ok, blocked, total, latencies}
         self._watch_stats_interval: float = 0.0  # 目前使用的 interval
+        self._browser_cookie_names: set[str] = set()
+        self._auth_cookie_baseline: dict[str, str] = {}
 
     # ── HTTP client 管理 ──────────────────────────────────────
 
@@ -105,6 +109,11 @@ class TixcraftApiBot(TixcraftBot):
         for c in all_cookies:
             if c.get("value"):  # 跳過空值（加密解不開的）
                 browser_jar[c["name"]] = c["value"]
+        self._browser_cookie_names = set(browser_jar.keys())
+        if not self._auth_cookie_baseline:
+            self._auth_cookie_baseline = {
+                name: value for name, value in browser_jar.items() if name in SENSITIVE_BROWSER_AUTH_COOKIES
+            }
 
         # 永遠用匯出的 JSON 補齊缺少的 cookie，但保留瀏覽器已持有的最新值。
         jar = self._load_cookies_from_json(
@@ -114,7 +123,7 @@ class TixcraftApiBot(TixcraftBot):
         missing_browser_cookies = [
             {"name": k, "value": v, "url": BASE}
             for k, v in jar.items()
-            if k not in browser_jar
+            if k not in browser_jar and k not in SENSITIVE_BROWSER_AUTH_COOKIES
         ]
         if missing_browser_cookies:
             await self.page.set_cookies(missing_browser_cookies)
@@ -670,6 +679,8 @@ class TixcraftApiBot(TixcraftBot):
                 value = c.get("value")
                 if not name or not value or name in jar:
                     continue
+                if name in SENSITIVE_BROWSER_AUTH_COOKIES:
+                    continue
                 jar[name] = value
                 added += 1
             logger.info(
@@ -784,11 +795,49 @@ class TixcraftApiBot(TixcraftBot):
         """將 HTTP client 的 cookie 同步回瀏覽器（引擎無關）"""
         if not self._http or not self.page:
             return
-        cookies = [{"name": k, "value": v, "url": "https://tixcraft.com"}
-                   for k, v in self._http.cookies.items()]
+        cookies = []
+        skipped_auth = []
+        for k, v in self._http.cookies.items():
+            # 敏感登入 cookie 永遠保留瀏覽器原值，避免 API 流程把 profile 登入態覆蓋掉。
+            if k in SENSITIVE_BROWSER_AUTH_COOKIES:
+                skipped_auth.append(k)
+                continue
+            cookies.append({"name": k, "value": v, "url": "https://tixcraft.com"})
+        if skipped_auth:
+            logger.info(
+                "略過同步敏感登入 cookie: %s",
+                ", ".join(sorted(set(skipped_auth))),
+            )
         if cookies:
             logger.info("正在同步 %d 個 Cookie 至瀏覽器...", len(cookies))
             await self.page.set_cookies(cookies)
+
+    async def _snapshot_browser_auth_cookies(self) -> dict[str, str]:
+        """快照目前瀏覽器登入相關 cookie，供 API 失敗時回復。"""
+        if not self.page:
+            return {}
+        try:
+            all_cookies = await self.page.get_all_cookies()
+        except Exception:
+            return {}
+        snapshot = {}
+        for cookie in all_cookies:
+            name = str(cookie.get("name", ""))
+            value = str(cookie.get("value", ""))
+            if name in SENSITIVE_BROWSER_AUTH_COOKIES and value:
+                snapshot[name] = value
+        return snapshot
+
+    async def _restore_browser_auth_cookies(self, snapshot: dict[str, str]) -> None:
+        """把快照的登入 cookie 寫回瀏覽器，避免 API 失敗污染 profile。"""
+        if not self.page or not snapshot:
+            return
+        try:
+            cookies = [{"name": name, "value": value, "url": BASE} for name, value in snapshot.items()]
+            await self.page.set_cookies(cookies)
+            logger.info("已回復瀏覽器登入 cookie 快照: %s", ", ".join(sorted(snapshot.keys())))
+        except Exception:
+            logger.warning("回復瀏覽器登入 cookie 快照失敗", exc_info=True)
 
     def _trace_api_response(self, response: curl_requests.Response, *, note: str = "") -> None:
         request = getattr(response, "request", None)
@@ -820,14 +869,10 @@ class TixcraftApiBot(TixcraftBot):
         else:
             await self._open_page(self.event.url)
 
-        # 確認已登入
-        url = await self._current_url()
-        if detect_login_required("", url):
-            if self.config.browser.headless:
-                # headless 模式無法手動登入，直接拋出
-                self._raise_login_expired()
-            logger.warning("需要登入，請在瀏覽器中手動登入...")
-            await self._wait_for_login()
+        # Full 模式也使用與瀏覽器模式一致的登入 gate，避免流程跑到 order 才發現未登入。
+        if self.config.browser.headless and await self._is_login_required():
+            self._raise_login_expired()
+        await self.ensure_login_gate()
 
         await self._wait_for_browser_session_ready()
         # 從瀏覽器提取 cookie
@@ -1173,6 +1218,7 @@ class TixcraftApiBot(TixcraftBot):
                 # 跳到結帳頁 → 切回瀏覽器處理（Sit tight 用 JS 動態更新，API GET 拿不到付款表單）
                 if "/ticket/order" in redirect_url or "/ticket/checkout" in redirect_url:
                     logger.info("API 送單成功！切回瀏覽器處理 Sit tight + 付款...")
+                    auth_snapshot = await self._snapshot_browser_auth_cookies()
                     # 寫出 checkout relay 檔案，讓本機可以接力結帳
                     await self._write_checkout_relay(redirect_url)
                     await self._sync_cookies_to_browser()
@@ -1191,15 +1237,24 @@ class TixcraftApiBot(TixcraftBot):
                     # 判斷結果
                     fail_back = ["/ticket/area/", "/ticket/ticket/", "/activity/game/"]
                     if any(p in final_url for p in fail_back) or final_url.rstrip("/").endswith("tixcraft.com"):
+                        await self._restore_browser_auth_cookies(auth_snapshot)
                         logger.warning("Sit tight 後被踢回: %s", final_url)
                         return False
                     # /order（票夾）但不是 /ticket/order → Sit tight 失敗，訂單未完成付款
                     if final_url.rstrip("/").endswith("/order") and "/ticket/order" not in final_url:
+                        await self._restore_browser_auth_cookies(auth_snapshot)
                         logger.warning("Sit tight 後跳到票夾（非結帳頁）: %s，訂單未完成付款", final_url)
                         return False
                     # 跳到登入頁或外部頁面 → session 過期，不算成功
-                    if "/login" in final_url or "tixcraft.com" not in final_url:
-                        logger.warning("Sit tight 後跳到非 tixcraft 頁面（session 過期？）: %s", final_url)
+                    if "/login" in final_url:
+                        await self._restore_browser_auth_cookies(auth_snapshot)
+                        self.last_error = f"步驟4 Sit tight：被導到登入頁 ({final_url})"
+                        logger.warning("API: %s", self.last_error)
+                        return False
+                    if "tixcraft.com" not in final_url:
+                        await self._restore_browser_auth_cookies(auth_snapshot)
+                        self.last_error = f"步驟4 Sit tight：跳到外部頁面 ({final_url})"
+                        logger.warning("API: %s", self.last_error)
                         return False
                     # 確認是付款相關頁面才算成功
                     success_patterns = ["/ticket/order", "/ticket/checkout", "/ticket/payment"]
@@ -1490,12 +1545,9 @@ class TixcraftApiBot(TixcraftBot):
         if self.config.browser.pre_warm:
             await self.pre_warm()
 
-        url = await self._current_url()
-        if detect_login_required("", url):
-            if self.config.browser.headless:
-                self._raise_login_expired()
-            logger.warning("需要登入，請在瀏覽器中手動登入...")
-            await self._wait_for_login()
+        if self.config.browser.headless and await self._is_login_required():
+            self._raise_login_expired()
+        await self.ensure_login_gate()
 
         await self._wait_for_browser_session_ready()
         await self._init_http()
@@ -1799,11 +1851,24 @@ class TixcraftApiBot(TixcraftBot):
         url = await self.page.current_url()
         success = await self._fill_ticket_form_api(url)
         if not success:
+            err_text = (self.last_error or "").lower()
+            if any(keyword in err_text for keyword in ("登入", "login", "cookie 過期", "session")):
+                logger.warning("API 結帳偵測登入失效，回到登入 gate 重新驗證")
+                await self.ensure_login_gate()
+                return
             logger.warning("API 結帳失敗，回退至瀏覽器手動模式")
             await super()._fill_ticket_form()
 
     async def close(self):
         """關閉 HTTP client + 瀏覽器"""
+        # API 模式若流程末端落到登入頁，回復啟動時的登入 cookie 基線，避免污染 chrome_profile。
+        if self._auth_cookie_baseline and self.page:
+            try:
+                current_url = await self._current_url()
+                if await self._is_login_required(current_url):
+                    await self._restore_browser_auth_cookies(self._auth_cookie_baseline)
+            except Exception:
+                logger.debug("關閉前回復登入 cookie 基線失敗", exc_info=True)
         if self._http:
             if hasattr(self._http, "close"):
                 close_result = self._http.close()

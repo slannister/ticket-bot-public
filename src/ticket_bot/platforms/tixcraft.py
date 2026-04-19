@@ -61,6 +61,24 @@ COMING_SOON_JS = """
 })()
 """
 
+# ── Order 錯誤/公告文字分類 ───────────────────────────────────
+ORDER_ERROR_ALLOWLIST = (
+    r"(請|請先|尚未|未|必須|需).{0,8}(選擇|勾選|填寫).{0,18}(付款|配送|取票|運送|條款|同意)",
+    r"(請|請先|尚未|未).{0,12}(同意|勾選).{0,12}(條款|規範|注意事項|配送方式)",
+    r"驗證碼.{0,10}(不正確|錯誤|失敗|重新輸入)",
+    r"(付款|配送|取票).{0,8}(錯誤|失敗|無效|不可用)",
+    r"(invalid|incorrect|please select|required|must select|missing|failed|timeout|expired)",
+    r"(已售完|sold out|session expired|已逾時|已過期)",
+)
+
+ORDER_ERROR_BLOCKLIST = (
+    r"請慎防詐騙",
+    r"切勿相信來路不明",
+    r"客服通知",
+    r"防詐",
+    r"官方公告",
+)
+
 
 class LoginRequiredError(RuntimeError):
     """登入 gate 未通過時拋出。"""
@@ -996,6 +1014,25 @@ URL: {url}
         """)
         return result if isinstance(result, dict) else {"missing": ["invalid"], "groups": []}
 
+    @staticmethod
+    def _normalize_order_message(text: str) -> str:
+        """標準化 order 頁訊息文字，便於分類。"""
+        return re.sub(r"\s+", " ", str(text or "")).strip()
+
+    @classmethod
+    def _classify_order_message(cls, text: str) -> str:
+        """分類 order 頁訊息: error / notice / unknown / empty。"""
+        message = cls._normalize_order_message(text)
+        if not message:
+            return "empty"
+        if any(re.search(pattern, message, re.IGNORECASE) for pattern in ORDER_ERROR_BLOCKLIST):
+            return "notice"
+        if any(re.search(pattern, message, re.IGNORECASE) for pattern in ORDER_ERROR_ALLOWLIST):
+            return "error"
+        if re.search(r"(error|錯誤|失敗|無法|invalid|incorrect|required|failed|逾時|過期)", message, re.IGNORECASE):
+            return "error"
+        return "unknown"
+
     async def _read_order_alerts(self, timeout: float = 1.0) -> list[str]:
         """安全讀取 order 頁 alert 訊息，避免 evaluate 在 dialog 場景卡住。"""
         if not self.page:
@@ -1051,6 +1088,7 @@ URL: {url}
 
         # 監控 "Sit tight" 過程中頁面是否跳轉（= 訂單失敗）
         logger.info("等待 Sit tight 處理...")
+        last_state_hint: tuple[str, str] | None = None
         for wait in range(200):  # 最多 60 秒
             state = await self.page.evaluate("""
                 (() => {
@@ -1082,7 +1120,15 @@ URL: {url}
             if state and state.get("alerts"):
                 logger.warning("Order 頁 alert 訊息: %s", state["alerts"])
             if state and state.get("errText"):
-                logger.warning("Order 頁錯誤元素: %s", state["errText"])
+                err_text = self._normalize_order_message(state["errText"])[:120]
+                kind = self._classify_order_message(err_text)
+                hint_key = (kind, err_text)
+                if hint_key != last_state_hint:
+                    if kind == "error":
+                        logger.warning("Order 頁錯誤元素(有效): %s", err_text)
+                    elif kind == "notice":
+                        logger.info("Order 頁公告文字(忽略): %s", err_text)
+                    last_state_hint = hint_key
             # 檢查是否已被踢回其他頁面（= 訂單失敗）
             try:
                 cur = await self._current_url()
@@ -1100,6 +1146,8 @@ URL: {url}
                     """)
                     # 精確診斷 Sit tight 失敗原因
                     main_text = diag.get("mainText", "")
+                    diag_err_text = self._normalize_order_message(diag.get("errText", ""))[:200]
+                    diag_err_kind = self._classify_order_message(diag_err_text)
                     if "/ticket/area/" in cur:
                         reason = "座位被搶走，踢回選區頁"
                     elif cur.rstrip("/").endswith("/order"):
@@ -1110,8 +1158,8 @@ URL: {url}
                         reason = "已售完 (sold out)"
                     elif diag.get("alerts"):
                         reason = f"alert: {diag['alerts']}"
-                    elif diag.get("errText"):
-                        reason = diag["errText"][:100]
+                    elif diag_err_kind == "error":
+                        reason = diag_err_text[:100]
                     else:
                         reason = f"未知原因，頁面: {main_text[:100]}"
                     logger.warning("Sit tight 失敗: %s (URL: %s)", reason, cur)
