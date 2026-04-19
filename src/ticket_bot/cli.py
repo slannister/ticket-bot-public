@@ -352,8 +352,31 @@ def login(ctx, platform, session_name):
 
         await asyncio.get_event_loop().run_in_executor(None, input)
 
-        url = await page.current_url()
-        click.echo(f"目前頁面: {url}")
+        # 關閉前：跳到需要登入的頁面驗證（未登入會被 redirect 到登入頁）
+        if target_platform == "tixcraft":
+            verify_url = "https://tixcraft.com/"
+        else:
+            # kktix：用需要登入的 account 頁面，未登入會被 redirect 到 /users/sign_in
+            verify_url = "https://kktix.com/account"
+        try:
+            await page.goto(verify_url)
+            await asyncio.sleep(1.5)
+            url = await page.current_url()
+            html = await page.evaluate("document.documentElement.outerHTML") or ""
+            if target_platform == "tixcraft":
+                from ticket_bot.platforms.tixcraft_parser import detect_login_required
+                not_logged_in = detect_login_required(html, url)
+            else:
+                # kktix：被 redirect 到 sign_in 或 login 頁面代表未登入
+                not_logged_in = "sign_in" in url or "login" in url
+            if not_logged_in:
+                click.echo(f"[WARNING] 偵測到尚未登入（頁面: {url}）。請確認登入後再試。")
+            else:
+                click.echo(f"[OK] 登入驗證通過（頁面: {url}）。")
+        except Exception as e:
+            click.echo(f"[WARNING] 登入驗證時發生錯誤: {e}")
+            url = await page.current_url()
+
         await engine.close()
         click.echo(f"瀏覽器已關閉，登入狀態已儲存到 {os.path.abspath(login_session.user_data_dir)}。")
 
