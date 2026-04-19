@@ -165,9 +165,11 @@ class TixcraftBot:
             await self.page.sleep(2.0)
             elapsed += 2.0
             url = await self._current_url()
-            if "tixcraft.com" in url and "login" not in url and "facebook.com" not in url and "accounts.google.com" not in url:
-                logger.info("登入成功！目前頁面: %s", url)
-                return True
+            if "tixcraft.com" in url and "facebook.com" not in url and "accounts.google.com" not in url:
+                # 單看 URL 離開 login 頁不夠，必須再確認頁面沒有未登入訊號。
+                if not await self._is_login_required(url):
+                    logger.info("登入成功！目前頁面: %s", url)
+                    return True
             if int(elapsed) % 10 == 0:
                 logger.info("等待登入中... (已等 %.0f 秒)", elapsed)
         logger.error("等待登入逾時 (%.0f 秒)", timeout)
@@ -204,11 +206,21 @@ class TixcraftBot:
 
         await self.page.goto(self.event.url)
         await self.page.sleep(0.5)
-        final_url = await self._current_url()
-        if await self._is_login_required(final_url):
-            raise LoginRequiredError("登入驗證未通過，run 已中止")
-
-        logger.info("[%s] AUTH_READY: 登入驗證通過 (%s)", self._session_label, final_url)
+        # 登入後頁面導覽列/會員區塊有機會延遲更新，避免一次判斷就誤判未登入。
+        verify_timeout = 6.0
+        verify_interval = 0.8
+        elapsed = 0.0
+        while True:
+            final_url = await self._current_url()
+            if not await self._is_login_required(final_url):
+                logger.info("[%s] AUTH_READY: 登入驗證通過 (%s)", self._session_label, final_url)
+                return
+            if elapsed >= verify_timeout:
+                raise LoginRequiredError("登入驗證未通過，run 已中止")
+            await self.page.sleep(verify_interval)
+            elapsed += verify_interval
+            if elapsed >= 1.6 and int(elapsed * 10) % 20 == 0:
+                logger.info("[%s] AUTH_VERIFY_RETRY: 等待登入狀態穩定中 (%.1fs)", self._session_label, elapsed)
 
     async def run(self) -> bool:
         """執行完整搶票流程，回傳是否成功進入結帳"""
@@ -469,25 +481,63 @@ URL: {url}
                     if url_map:
                         area_kw = self.event.area_keyword
                         # 有關鍵字 → 找匹配的區域 ID
-                        if area_kw:
-                            # 找 area ID 對應的文字
-                            for aid, ticket_path in url_map.items():
-                                # 在 HTML 裡找這個 ID 附近的文字
-                                pattern = f'id="{aid}"[^>]*>[^<]*([^<]*)'
-                                txt_match = _re.search(pattern, html)
-                                if txt_match and area_kw in txt_match.group(0):
-                                    logger.info("HTTP areaUrlList 匹配: %s → %s", aid, ticket_path)
-                                    return ticket_path if ticket_path.startswith("http") else f"https://tixcraft.com{ticket_path}"
-                        # 沒關鍵字 → 第一個（排除身障票和已知失敗區域）
+                        _sold_out_re = _re.compile(r'已售完|sold\s*out', _re.IGNORECASE)
                         _skip_re = _re.compile(r'身心障礙|身障|輪椅|wheelchair|殘障', _re.IGNORECASE)
+                        # 輔助：從 HTML 提取 area ID 附近的純文字和售完狀態
+                        def _area_context(aid_key):
+                            # 抓 <li> 或 <a> 包含此 ID 的整段內容（最多 500 字元）
+                            li_pat = f'<li[^>]*id="{aid_key}"[^>]*>(.{{0,500}}?)</li>'
+                            li_m = _re.search(li_pat, html, _re.DOTALL | _re.IGNORECASE)
+                            if not li_m:
+                                # fallback: 從 id 後取 500 字元
+                                a_pat = f'id="{aid_key}"'
+                                a_m = _re.search(a_pat, html)
+                                if not a_m:
+                                    return '', '', False
+                                chunk = html[a_m.start():a_m.start() + 500]
+                            else:
+                                chunk = li_m.group(0)
+                            # 去 HTML tag 得純文字
+                            plain = _re.sub(r'<[^>]+>', ' ', chunk)
+                            is_sold = bool(_sold_out_re.search(plain))
+                            # 找群組標題：往前搜尋最近的 group_name 或 area header
+                            aid_pos = html.find(f'id="{aid_key}"')
+                            group_name = ''
+                            if aid_pos > 0:
+                                before = html[max(0, aid_pos - 1500):aid_pos]
+                                # 找最後一個群組標題（支援多種 class 命名）
+                                gm = _re.findall(r'class="[^"]*(?:group_name|area[_-]?title|area[_-]?header)[^"]*"[^>]*>([^<]+)', before)
+                                if not gm:
+                                    # fallback: 找 data-group 屬性附近的文字，或粗體標題
+                                    gm = _re.findall(r'<(?:div|h[1-6]|strong|b)[^>]*>([^<]{2,60}(?:區|座位|票)[^<]{0,40})</\1?', before)
+                                if gm:
+                                    group_name = gm[-1].strip()
+                            return plain, group_name, is_sold
+
+                        if area_kw:
+                            for aid, ticket_path in url_map.items():
+                                plain, group_name, is_sold = _area_context(aid)
+                                if area_kw not in plain and area_kw not in group_name:
+                                    continue
+                                if is_sold:
+                                    logger.info("HTTP 跳過已售完區: %s", aid)
+                                    continue
+                                logger.info("HTTP areaUrlList 匹配: %s → %s", aid, ticket_path)
+                                return ticket_path if ticket_path.startswith("http") else f"https://tixcraft.com{ticket_path}"
+                            # 有關鍵字但 HTTP 沒匹配到 → 回傳 None 讓瀏覽器路徑處理
+                            logger.info("HTTP 關鍵字 '%s' 無匹配，交由瀏覽器選區", area_kw)
+                            return None
+                        # 沒關鍵字 → 第一個（排除身障票、已售完和已知失敗區域）
                         for aid, ticket_path in url_map.items():
                             full = ticket_path if ticket_path.startswith("http") else f"https://tixcraft.com{ticket_path}"
                             if full in self._failed_areas:
                                 continue
-                            # 檢查 area ID 附近文字是否含身障
-                            ctx = _re.search(f'id="{aid}"[^>]*>([^<]{{0,80}})', html)
-                            if ctx and _skip_re.search(ctx.group(1)):
-                                logger.info("HTTP 跳過身障區: %s", ctx.group(1)[:30])
+                            plain, _gn, is_sold = _area_context(aid)
+                            if _skip_re.search(plain):
+                                logger.info("HTTP 跳過身障區: %s", plain[:30])
+                                continue
+                            if is_sold:
+                                logger.info("HTTP 跳過已售完區: %s", plain[:30])
                                 continue
                             logger.info("HTTP areaUrlList 選區: %s", full)
                             return full
@@ -724,24 +774,37 @@ URL: {url}
                 let firstName = '';
                 let available = 0;
                 let soldOut = 0;
+                const soldOutRe = /已售完|sold\\s*out/i;
+                const skipRe = /身心障礙|身障|輪椅|wheelchair|殘障/i;
 
                 for (const zone of zones) {{
-                    // 找所有 <a>，排除 disabled 和不可見的
                     const links = zone.querySelectorAll('a');
                     for (const link of links) {{
                         if (link.classList.contains('disabled')) {{ soldOut++; continue; }}
-                        // 檢查可見性（opacity > 0 且不是 display:none）
                         const style = window.getComputedStyle(link);
-                        if (style.display === 'none' || style.opacity === '0') {{ soldOut++; continue; }}
+                        if (style.display === 'none' || parseFloat(style.opacity) < 0.5) {{ soldOut++; continue; }}
+                        // 檢查父 <li> opacity（tixcraft 售完區用 li opacity 0.3）
+                        const parentLi = link.closest('li');
+                        if (parentLi && parseFloat(window.getComputedStyle(parentLi).opacity) < 0.5) {{ soldOut++; continue; }}
 
                         const text = link.textContent.trim();
-                        // 跳過身障/輪椅區（用 zone 層級文字判斷，因為身障標籤可能不在 <a> 上）
-                        const zoneText = zone.textContent.trim();
-                        if (/身心障礙|身障|輪椅|wheelchair|殘障/i.test(zoneText)) {{ soldOut++; continue; }}
+                        const contextText = parentLi ? parentLi.textContent.trim() : text;
+                        // 跳過已售完區域
+                        if (soldOutRe.test(contextText)) {{ soldOut++; continue; }}
+                        // 跳過身障/輪椅區（用 link + 父 li 文字判斷，不用整個 zone 避免誤判）
+                        if (skipRe.test(contextText)) {{ soldOut++; continue; }}
                         available++;
 
-                        // 有關鍵字 → 匹配就直接點
-                        if (keyword && (text.includes(keyword) || zoneText.includes(keyword))) {{
+                        // 找 link 所屬群組標題（<ul> 的前一個兄弟元素）
+                        let groupText = '';
+                        const parentUl = link.closest('ul');
+                        if (parentUl) {{
+                            const prev = parentUl.previousElementSibling;
+                            if (prev) groupText = prev.textContent.trim();
+                        }}
+
+                        // 有關鍵字 → 匹配 link 文字或所屬群組標題
+                        if (keyword && (text.includes(keyword) || groupText.includes(keyword))) {{
                             if (typeof areaUrlList !== 'undefined' && areaUrlList[link.id]) {{
                                 window.location.href = areaUrlList[link.id];
                             }} else {{
@@ -795,6 +858,159 @@ URL: {url}
         logger.info("返回場次頁: %s", url)
         await self.page.goto(url)
         await self.page.sleep(0.3)
+
+    async def _apply_order_form_choices(self) -> list[str]:
+        """在 order/checkout 頁面選擇付款與配送，並勾選必要同意欄位。"""
+        if not self.page:
+            return []
+        result = await self.page.evaluate("""
+            (() => {
+                const log = [];
+                const allSelects = [...document.querySelectorAll('select')];
+                const allRadios = [...document.querySelectorAll('input[type="radio"]')];
+
+                const payKw = ['atm', '虛擬帳號', '轉帳', '匯款', 'credit', '信用卡', '付款', '繳費'];
+                const delivKw = ['ibon', '超商', '便利商店', '7-eleven', '7-11', '配送', '取票', '郵寄', 'delivery', 'shipment'];
+
+                const findMatch = (options, keywords) => {
+                    for (const kw of keywords) {
+                        const m = options.find(o => (o.text || '').toLowerCase().includes(kw));
+                        if (m) return m;
+                    }
+                    return null;
+                };
+
+                for (const sel of allSelects) {
+                    const options = [...sel.options].filter(o => o.value && !o.disabled);
+                    if (options.length <= 1) continue;
+                    const ctx = `${sel.name} ${sel.id} ${sel.getAttribute('aria-label') || ''}`.toLowerCase();
+                    const textBag = options.map(o => (o.text || '').toLowerCase()).join(' ');
+                    const looksLikePay = /payment|付款|信用卡|atm|轉帳|繳費/.test(ctx + ' ' + textBag);
+                    const looksLikeDeliv = /shipment|delivery|配送|取票|郵寄|超商|ibon|便利商店/.test(ctx + ' ' + textBag);
+
+                    let match = findMatch(options, looksLikePay ? payKw : (looksLikeDeliv ? delivKw : [...payKw, ...delivKw]));
+                    if (!match) {
+                        match = options.find(o => o.value !== '0') || options[0];
+                    }
+                    if (match && sel.value !== match.value) {
+                        sel.value = match.value;
+                        sel.dispatchEvent(new Event('change', {bubbles: true}));
+                        log.push('select [' + (sel.name || sel.id) + ']: ' + match.text.trim());
+                    }
+                }
+
+                const radioGroups = {};
+                for (const r of allRadios) {
+                    if (r.disabled) continue;
+                    if (!radioGroups[r.name]) radioGroups[r.name] = [];
+                    radioGroups[r.name].push(r);
+                }
+                for (const [name, radios] of Object.entries(radioGroups)) {
+                    const labels = radios.map(r =>
+                        (r.closest('label')?.textContent || r.parentElement?.textContent || '').toLowerCase()
+                    );
+                    const groupText = `${name} ${labels.join(' ')}`.toLowerCase();
+                    const looksLikePay = /payment|付款|信用卡|atm|轉帳|繳費/.test(groupText);
+                    const keywords = looksLikePay ? payKw : delivKw;
+
+                    let picked = false;
+                    for (const kw of keywords) {
+                        for (let i = 0; i < radios.length; i++) {
+                            if (labels[i].includes(kw)) {
+                                radios[i].click();
+                                log.push('radio [' + name + ']: ' + labels[i].trim().substring(0, 30));
+                                picked = true;
+                                break;
+                            }
+                        }
+                        if (picked) break;
+                    }
+                    if (!picked) {
+                        const fallback = radios.find(r => !r.checked) || radios[0];
+                        if (fallback && !fallback.checked) {
+                            fallback.click();
+                            const idx = radios.indexOf(fallback);
+                            log.push('radio fallback [' + name + ']: ' + (labels[idx] || '').trim().substring(0, 30));
+                        }
+                    }
+                }
+
+                const cbs = document.querySelectorAll('input[type="checkbox"]');
+                for (const cb of cbs) {
+                    if (cb.disabled || cb.checked) continue;
+                    const ctx = `${cb.name} ${cb.id} ${cb.closest('label')?.textContent || cb.parentElement?.textContent || ''}`.toLowerCase();
+                    if (/^ot-|cookie|privacy preference/.test((cb.id || cb.name || '').toLowerCase())) continue;
+                    const requiredLike = cb.required || /agree|terms|policy|同意|條款|配送|取票|付款|規則|規範/.test(ctx);
+                    if (requiredLike) {
+                        cb.click();
+                        log.push('checkbox: ' + (cb.name || cb.id));
+                    }
+                }
+
+                return log;
+            })()
+        """)
+        return result if isinstance(result, list) else []
+
+    async def _inspect_order_requirements(self) -> dict:
+        """檢查結帳必要欄位是否已選齊（付款/配送/必要 select）。"""
+        if not self.page:
+            return {"missing": ["no-page"], "groups": []}
+        result = await self.page.evaluate("""
+            (() => {
+                const missing = [];
+                const groups = [];
+                const radios = [...document.querySelectorAll('input[type="radio"]')]
+                    .filter(r => !r.disabled && (r.offsetParent !== null || r.checked));
+                const map = {};
+                for (const r of radios) {
+                    const name = r.name || '__unnamed__';
+                    if (!map[name]) map[name] = [];
+                    const label = (r.closest('label')?.textContent || r.parentElement?.textContent || '').toLowerCase();
+                    map[name].push({ checked: !!r.checked, label });
+                }
+                const isPay = (txt) => /payment|付款|信用卡|atm|轉帳|繳費/.test(txt);
+                const isShip = (txt) => /shipment|delivery|配送|取票|郵寄|超商|ibon|便利商店|現場/.test(txt);
+                for (const [name, items] of Object.entries(map)) {
+                    const text = `${name} ${items.map(i => i.label).join(' ')}`.toLowerCase();
+                    const checked = items.some(i => i.checked);
+                    const kind = isPay(text) ? 'payment' : (isShip(text) ? 'shipment' : 'other');
+                    groups.push({ name, kind, checked });
+                    if ((kind === 'payment' || kind === 'shipment') && !checked) {
+                        missing.push(`${kind}:${name}`);
+                    }
+                }
+
+                const selects = [...document.querySelectorAll('select')].filter(s => !s.disabled);
+                for (const sel of selects) {
+                    const options = [...sel.options].filter(o => o.value && !o.disabled);
+                    if (options.length <= 1) continue;
+                    const ctx = `${sel.name} ${sel.id} ${sel.getAttribute('aria-label') || ''}`.toLowerCase();
+                    const must = /payment|付款|信用卡|atm|shipment|delivery|配送|取票|郵寄|超商|ibon|便利商店/.test(ctx);
+                    if (must && (!sel.value || sel.value === '0')) {
+                        missing.push(`select:${sel.name || sel.id || 'unknown'}`);
+                    }
+                }
+                return { missing, groups };
+            })()
+        """)
+        return result if isinstance(result, dict) else {"missing": ["invalid"], "groups": []}
+
+    async def _read_order_alerts(self, timeout: float = 1.0) -> list[str]:
+        """安全讀取 order 頁 alert 訊息，避免 evaluate 在 dialog 場景卡住。"""
+        if not self.page:
+            return []
+        try:
+            alerts = await asyncio.wait_for(
+                self.page.evaluate("window.__orderAlerts || []"),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("讀取結帳 alert 逾時，改由下一輪流程繼續")
+            return []
+        except Exception:
+            return []
+        return alerts if isinstance(alerts, list) else []
 
     async def _handle_order(self) -> None:
         """處理訂單結帳頁面 (/ticket/order)，自動選取票/付款方式並送出
@@ -853,7 +1069,12 @@ URL: {url}
                     return { loading, payRadios, hasCheckout, allForms, alerts, errText };
                 })()
             """)
-            if state and (state.get("payRadios", 0) > 0 or state.get("hasCheckout")):
+            ready = bool(
+                state
+                and (state.get("payRadios", 0) > 0 or state.get("hasCheckout"))
+                and not state.get("loading")
+            )
+            if ready:
                 logger.info("結帳表單已就緒 (付款選項: %d, Checkout: %s)",
                            state.get("payRadios", 0), state.get("hasCheckout"))
                 break
@@ -928,85 +1149,27 @@ URL: {url}
         """)
         logger.info("表單元素: %s", form_debug)
 
-        # 全頁掃描：所有 select 用 option 文字匹配（含 display:none 的被 jQuery selectBox 隱藏的）
-        result = await self.page.evaluate("""
-            (() => {
-                const log = [];
-                const allSelects = [...document.querySelectorAll('select')];
-                const allRadios = [...document.querySelectorAll('input[type="radio"]')];
+        readiness = {"missing": ["not-checked"], "groups": []}
+        for round_idx in range(8):
+            actions = await self._apply_order_form_choices()
+            if actions:
+                for msg in actions:
+                    logger.info("  結帳: %s", msg)
+            elif round_idx == 0:
+                logger.warning("結帳頁面未偵測到可操作選項")
 
-                // 付款關鍵字優先序：ATM > ibon
-                const payKw = ['atm', '虛擬帳號', '轉帳', '匯款', 'ibon', '超商繳費', '超商付款'];
-                // 取票關鍵字優先序：ibon > 超商 > 郵寄
-                const delivKw = ['ibon', '超商', '便利商店', '7-eleven', '7-11', '郵寄'];
+            await self.page.sleep(0.25)
+            readiness = await self._inspect_order_requirements()
+            missing = readiness.get("missing") or []
+            if not missing:
+                break
+            if round_idx in (0, 7):
+                logger.warning("結帳欄位尚未完整（第 %d 輪）: %s", round_idx + 1, missing)
+            await self.page.sleep(0.35)
 
-                // === 處理所有 select ===
-                for (const sel of allSelects) {
-                    const options = [...sel.options].filter(o => o.value);
-                    if (options.length <= 1) continue;
-                    const optTexts = options.map(o => o.text.toLowerCase());
-
-                    // 判斷這個 select 是付款還是取票
-                    const looksLikePay = optTexts.some(t => /atm|信用卡|付款|繳費|匯款/.test(t));
-                    const looksLikeDeliv = optTexts.some(t => /ibon|超商|郵寄|取票|現場/.test(t));
-
-                    const keywords = looksLikePay ? payKw : (looksLikeDeliv ? delivKw : [...payKw, ...delivKw]);
-
-                    for (const kw of keywords) {
-                        const match = options.find(o => o.text.toLowerCase().includes(kw));
-                        if (match && sel.value !== match.value) {
-                            sel.value = match.value;
-                            sel.dispatchEvent(new Event('change', {bubbles: true}));
-                            log.push('select [' + (sel.name || sel.id) + ']: ' + match.text.trim());
-                            break;
-                        }
-                    }
-                }
-
-                // === 處理所有 radio（按 name 分組）===
-                const radioGroups = {};
-                for (const r of allRadios) {
-                    if (!radioGroups[r.name]) radioGroups[r.name] = [];
-                    radioGroups[r.name].push(r);
-                }
-                for (const [name, radios] of Object.entries(radioGroups)) {
-                    const labels = radios.map(r =>
-                        (r.closest('label')?.textContent || r.parentElement?.textContent || '').toLowerCase()
-                    );
-                    const looksLikePay = labels.some(l => /atm|信用卡|付款|繳費/.test(l));
-                    const keywords = looksLikePay ? payKw : delivKw;
-
-                    let clicked = false;
-                    for (const kw of keywords) {
-                        for (let i = 0; i < radios.length; i++) {
-                            if (labels[i].includes(kw)) {
-                                radios[i].click();
-                                log.push('radio [' + name + ']: ' + labels[i].trim().substring(0, 30));
-                                clicked = true;
-                                break;
-                            }
-                        }
-                        if (clicked) break;
-                    }
-                }
-
-                // === 勾選所有 checkbox（同意條款）===
-                const cbs = document.querySelectorAll('input[type="checkbox"]');
-                for (const cb of cbs) {
-                    if (!cb.checked && !cb.disabled) {
-                        cb.click();
-                        log.push('checkbox: ' + (cb.name || cb.id));
-                    }
-                }
-
-                return log;
-            })()
-        """)
-        if result:
-            for msg in result:
-                logger.info("  結帳: %s", msg)
-        else:
-            logger.warning("結帳頁面未偵測到可操作選項")
+        if readiness.get("missing"):
+            logger.warning("結帳前置欄位未就緒，暫不提交: %s", readiness.get("missing"))
+            return
 
         # 等 AJAX 更新
         await self.page.sleep(0.5)
@@ -1060,6 +1223,12 @@ URL: {url}
 
             # 點完 Checkout 後等頁面跳轉
             await self.page.sleep(2.0)
+            alerts = await self._read_order_alerts()
+            if alerts:
+                logger.warning("結帳送出後 alert 訊息: %s", alerts)
+                if any(re.search(r"配送|取票|付款|同意|請選擇|choose", str(a), re.IGNORECASE) for a in alerts):
+                    logger.warning("偵測到結帳前置條件提示，回到結帳流程補齊後重試")
+                    return
             try:
                 next_url = await self._current_url()
             except Exception:
@@ -1206,11 +1375,27 @@ URL: {url}
         # 4. 等待頁面跳轉（驗證碼送出後），檢查 alert
         try:
             await self.page.sleep(0.5)
-            alerts = await self.page.evaluate("window.__ticketAlerts || []")
+            alerts = await self._read_ticket_alerts()
             if alerts:
                 logger.warning("驗證碼送出後 alert: %s", alerts)
         except Exception:
             pass
+
+    async def _read_ticket_alerts(self, timeout: float = 1.2) -> list[str]:
+        """安全讀取 ticket 頁 alert 訊息，避免 dialog 場景 evaluate 卡死。"""
+        if not self.page:
+            return []
+        try:
+            alerts = await asyncio.wait_for(
+                self.page.evaluate("window.__ticketAlerts || []"),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("讀取驗證碼 alert 逾時，略過並進入下一輪重試")
+            return []
+        except Exception:
+            return []
+        return alerts if isinstance(alerts, list) else []
 
     async def _wait_for_manual_submit(self, timeout: float = 120.0) -> None:
         """等待使用者手動輸入驗證碼並送出，偵測離開 /ticket/ticket/ 頁面"""
@@ -1647,38 +1832,53 @@ URL: {url}
                 scan_result = await self.page.evaluate(f"""
                     (() => {{
                         const skipRe = /身心障礙|身障|輪椅|wheelchair|殘障/i;
+                        const soldOutRe = /已售完|sold\\s*out/i;
                         const keyword = '{area_kw}';
                         const urlList = (typeof areaUrlList !== 'undefined') ? areaUrlList : {{}};
 
                         const zones = document.querySelectorAll('.zone');
                         let available = 0, disabledOnly = 0;
-                        let targetId = null, targetText = '', targetUrl = '';
+                        let kwId = null, kwText = '', kwUrl = '';
+                        let fallbackId = null, fallbackText = '', fallbackUrl = '';
 
                         for (const zone of zones) {{
                             const links = zone.querySelectorAll('a');
                             for (const link of links) {{
                                 if (link.classList.contains('disabled')) continue;
                                 const style = window.getComputedStyle(link);
-                                if (style.display === 'none' || style.opacity === '0') continue;
+                                if (style.display === 'none' || parseFloat(style.opacity) < 0.5) continue;
+                                const parentLi = link.closest('li');
+                                if (parentLi && parseFloat(window.getComputedStyle(parentLi).opacity) < 0.5) continue;
                                 const linkUrl = urlList[link.id] || link.href || '';
                                 if (!linkUrl) continue;
 
-                                const zoneText = zone.textContent || '';
                                 const linkText = link.textContent.trim();
-                                if (skipRe.test(zoneText) || skipRe.test(linkText)) {{
+                                const contextText = parentLi ? parentLi.textContent.trim() : linkText;
+                                if (soldOutRe.test(contextText)) continue;
+                                if (skipRe.test(contextText)) {{
                                     disabledOnly++;
                                     continue;
                                 }}
 
                                 available++;
-                                if (keyword && !targetId && (linkText.includes(keyword) || zoneText.includes(keyword))) {{
-                                    targetId = link.id; targetText = linkText.substring(0, 60); targetUrl = linkUrl;
+                                // 找 link 所屬群組標題
+                                let groupText = '';
+                                const parentUl = link.closest('ul');
+                                if (parentUl) {{
+                                    const prev = parentUl.previousElementSibling;
+                                    if (prev) groupText = prev.textContent.trim();
                                 }}
-                                if (!targetId) {{
-                                    targetId = link.id; targetText = linkText.substring(0, 60); targetUrl = linkUrl;
+                                if (keyword && !kwId && (linkText.includes(keyword) || groupText.includes(keyword))) {{
+                                    kwId = link.id; kwText = linkText.substring(0, 60); kwUrl = linkUrl;
+                                }}
+                                if (!fallbackId) {{
+                                    fallbackId = link.id; fallbackText = linkText.substring(0, 60); fallbackUrl = linkUrl;
                                 }}
                             }}
                         }}
+                        const targetId = kwId || fallbackId;
+                        const targetText = kwId ? kwText : fallbackText;
+                        const targetUrl = kwId ? kwUrl : fallbackUrl;
                         return {{ available, disabledOnly, targetId, targetText, targetUrl }};
                     }})()
                 """)

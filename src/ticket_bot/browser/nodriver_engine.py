@@ -99,6 +99,23 @@ class NodriverPage(PageWrapper):
 
     def __init__(self, page):
         self._page = page
+        self._dialog_messages: list[str] = []
+        self._setup_dialog_handler()
+
+    def _setup_dialog_handler(self):
+        """自動接受 JavaScript alert/confirm/prompt 對話框，避免阻塞"""
+        import nodriver.cdp.page as cdp_page
+
+        async def _on_dialog(event: cdp_page.JavascriptDialogOpening):
+            msg = event.message or ""
+            self._dialog_messages.append(msg)
+            logger.info("自動關閉 JS 對話框 [%s]: %s", event.type_.value, msg[:80])
+            try:
+                await self._page.send(cdp_page.handle_javascript_dialog(accept=True))
+            except Exception as e:
+                logger.debug("關閉對話框失敗: %s", e)
+
+        self._page.add_handler(cdp_page.JavascriptDialogOpening, _on_dialog)
 
     async def goto(self, url: str) -> None:
         timeout_sec = float(os.getenv("NODRIVER_GOTO_TIMEOUT", "12"))
@@ -595,49 +612,36 @@ class NodriverEngine(BrowserEngine):
                     loop.default_exception_handler(context)
 
             loop.set_exception_handler(_suppress_conn_refused)
-            # 先透過 CDP 請求瀏覽器自行關閉（最優雅，確保資料寫入磁碟）
-            try:
-                if self._browser.connection:
-                    import nodriver.cdp.browser as cdp_browser
-                    await self._browser.connection.send(cdp_browser.close())
-                    await asyncio.sleep(2.0)
-            except Exception:
-                pass
+            # 優先優雅關閉，讓最新登入狀態有機會 flush 到磁碟。
+            graceful_closed = False
             try:
                 self._browser.stop()
-            except Exception:
-                pass
-            # 確保 chromium 主進程已退出 —— 先 SIGTERM，再 SIGKILL
+                graceful_closed = True
+                await asyncio.sleep(0.5)
+            except Exception as e:
+                logger.debug("NoDriver stop() 失敗，改走強制關閉: %s", e)
+
+            # 如果進程仍存活，最後才 fallback 到 SIGKILL，避免殭屍程序。
             if pid:
                 import signal
-                # 檢查進程是否還在（CDP close 可能已經結束它）
                 try:
-                    os.kill(pid, 0)
+                    os.kill(pid, 0)  # 確認進程是否仍存在
                 except (OSError, ProcessLookupError):
                     pid = None
                 if pid:
                     try:
-                        os.kill(pid, signal.SIGTERM)
-                        logger.debug("已發送 SIGTERM 至 chromium PID %d", pid)
+                        os.kill(pid, signal.SIGKILL)
+                        logger.debug("NoDriver stop 後進程仍存活，已強制終止 PID %d", pid)
+                        await asyncio.sleep(0.3)
                     except (OSError, ProcessLookupError):
-                        pid = None
-                if pid:
-                    # 給 Chrome 最多 3 秒完成清理
-                    for _ in range(6):
-                        await asyncio.sleep(0.5)
-                        try:
-                            os.kill(pid, 0)
-                        except (OSError, ProcessLookupError):
-                            break
-                    else:
-                        try:
-                            os.kill(pid, signal.SIGKILL)
-                            logger.debug("SIGTERM 超時，已強制殺 chromium PID %d", pid)
-                        except (OSError, ProcessLookupError):
-                            pass
+                        pass
             self._browser = None
-            # 瀏覽器已完全退出，現在安全地修改 Cookies DB
-            # 將 tixcraft session cookies 轉為 persistent，避免下次啟動被清除
+            # Chrome 已退出，現在安全地修改磁碟狀態：
+            # 1. 優雅關閉失敗時，仍保留 crash-restore fallback。
+            if not graceful_closed:
+                self._force_session_restore(self._user_data_dir)
+            # 2. 將 session cookie（is_persistent=0）直接改為 persistent（30 天），
+            #    讓下次正常啟動也能載入，不依賴 crash restore。
             self._persist_session_cookies_in_db(self._user_data_dir)
             # 還原原始 exception handler
             loop.set_exception_handler(_orig_handler)

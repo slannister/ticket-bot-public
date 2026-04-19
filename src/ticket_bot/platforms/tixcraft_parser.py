@@ -245,5 +245,15 @@ def detect_login_required(html: str, url: str = "") -> bool:
     """偵測是否需要登入"""
     if "login" in url or "facebook.com" in url or "accounts.google.com" in url:
         return True
-    return bool(re.search(r'login|sign.?in|登入', html, re.IGNORECASE) and
-                re.search(r'<form[^>]*login', html, re.IGNORECASE))
+    if not html:
+        return False
+    # 已登入的強訊號：頁面有登出連結/按鈕，直接判定已登入。
+    # 避免 tixcraft 已登入頁面中仍保留的隱藏登入 modal / nav 殘留觸發誤判。
+    if re.search(r'href=["\'][^"\']*(?:logout|sign_?out)', html, re.IGNORECASE):
+        return False
+    if re.search(r'>\s*(?:登出|Sign Out|Logout)\s*<', html):
+        return False
+    # 未登入時，導覽列同時有：① href 指向 login 的連結，② "Sign In" 或 "會員登入" 作為標籤文字。
+    has_login_href = bool(re.search(r'href=["\'][^"\']*login', html, re.IGNORECASE))
+    has_login_text = bool(re.search(r'>\s*(?:Sign In|會員登入)\s*<', html))
+    return has_login_href and has_login_text

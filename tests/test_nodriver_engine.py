@@ -181,31 +181,34 @@ def test_persist_session_cookies_in_db_converts_session_to_persistent(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_close_sends_cdp_close_before_stop(monkeypatch):
-    """close() 應先發送 CDP browser.close()，再呼叫 stop()"""
+async def test_close_prefers_stop_before_force_kill(monkeypatch):
+    """close() 應優先呼叫 stop()，且進程已退出時不發送 SIGKILL。"""
     engine = NodriverEngine()
-    conn = _FakeConnection()
-    # 使用不存在的 PID，讓 os.kill 直接跳過
-    fake_browser = _FakeBrowserForClose(pid=999999, connection=conn)
+    fake_browser = _FakeBrowserForClose(pid=999999, connection=None)
     engine._browser = fake_browser
 
+    kill_signals = []
     sleep_calls = []
-    original_sleep = __import__("asyncio").sleep
+
+    def fake_kill(pid, sig):
+        kill_signals.append((pid, sig))
+        # stop() 後進程不存在
+        raise ProcessLookupError()
 
     async def fake_sleep(seconds):
         sleep_calls.append(seconds)
 
+    monkeypatch.setattr("ticket_bot.browser.nodriver_engine.os.kill", fake_kill)
     monkeypatch.setattr("ticket_bot.browser.nodriver_engine.asyncio.sleep", fake_sleep)
 
     await engine.close()
 
-    # CDP close() 應該被呼叫
-    assert len(conn.sent_commands) >= 1
-    # stop() 應該被呼叫
+    # 優先 stop()
     assert fake_browser.stopped
-    # sleep 應該被呼叫（至少 CDP close 後的 2.0s）
-    assert any(s >= 2.0 for s in sleep_calls)
-    # 引擎應清空 browser 參考
+    # stop() 後應等待讓瀏覽器 flush 狀態
+    assert any(s >= 0.5 for s in sleep_calls)
+    # 進程不存在時不應送 SIGKILL
+    assert all(sig != signal.SIGKILL for _, sig in kill_signals)
     assert engine._browser is None
 
 
@@ -215,8 +218,8 @@ async def _noop_sleep(_seconds):
 
 
 @pytest.mark.asyncio
-async def test_close_no_sigkill_when_process_exits_after_cdp_close(monkeypatch):
-    """當 CDP close 成功讓 Chrome 退出時，不應發送 SIGKILL"""
+async def test_close_no_sigkill_when_process_exits_after_stop(monkeypatch):
+    """當 stop() 後進程已退出，不應發送 SIGKILL。"""
     engine = NodriverEngine()
     conn = _FakeConnection()
     # 使用不存在的 PID 模擬「進程已退出」
@@ -241,8 +244,8 @@ async def test_close_no_sigkill_when_process_exits_after_cdp_close(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_close_sends_sigterm_then_waits_before_sigkill(monkeypatch):
-    """當進程遲遲不退出時，應 SIGTERM → 等待 → SIGKILL"""
+async def test_close_sends_sigkill_when_process_still_alive(monkeypatch):
+    """當 stop() 後進程仍存活時，應 fallback 發送 SIGKILL。"""
     engine = NodriverEngine()
     fake_browser = _FakeBrowserForClose(pid=999999, connection=None)
     engine._browser = fake_browser
@@ -263,9 +266,6 @@ async def test_close_sends_sigterm_then_waits_before_sigkill(monkeypatch):
     await engine.close()
 
     sent_sigs = [sig for _, sig in kill_signals]
-    # 應先檢查進程存在(sig=0)，再 SIGTERM，再多次 sig=0 檢查，最後 SIGKILL
-    assert signal.SIGTERM in sent_sigs
-    sigkill_idx = next((i for i, s in enumerate(sent_sigs) if s == signal.SIGKILL), None)
-    sigterm_idx = next(i for i, s in enumerate(sent_sigs) if s == signal.SIGTERM)
-    assert sigkill_idx is not None, "進程不退出時應最終 SIGKILL"
-    assert sigkill_idx > sigterm_idx, "SIGKILL 應在 SIGTERM 之後"
+    # 應先檢查進程存在(sig=0)，再最終 SIGKILL
+    assert 0 in sent_sigs
+    assert signal.SIGKILL in sent_sigs
