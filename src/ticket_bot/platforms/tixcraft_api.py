@@ -16,6 +16,7 @@ from ticket_bot.platforms.tixcraft_parser import (
     parse_game_list,
     parse_verify_page,
     parse_area_list,
+    detect_blocked_page,
     detect_coming_soon,
     detect_login_required,
     matches_any_keyword,
@@ -53,6 +54,11 @@ class SessionFailoverRequiredError(RuntimeError):
     pass
 
 
+class PerimeterXBlockedError(RuntimeError):
+    """偵測到 PerimeterX IP 層級封鎖頁，再 poll 只會讓 IP 被列得更死。"""
+    pass
+
+
 class TixcraftApiBot(TixcraftBot):
     """
     繼承 TixcraftBot，以 curl_cffi 取代瀏覽器 DOM 操作。
@@ -86,6 +92,7 @@ class TixcraftApiBot(TixcraftBot):
         self._watch_stats_interval: float = 0.0  # 目前使用的 interval
         self._browser_cookie_names: set[str] = set()
         self._auth_cookie_baseline: dict[str, str] = {}
+        self._area_rotation_next_index: dict[str, int] = {}
 
     # ── HTTP client 管理 ──────────────────────────────────────
 
@@ -344,6 +351,12 @@ class TixcraftApiBot(TixcraftBot):
     def _raise_session_failover(self, reason: str) -> None:
         self.last_error = reason
         raise SessionFailoverRequiredError(reason)
+
+    def _raise_if_blocked(self, html: str, *, where: str) -> None:
+        if detect_blocked_page(html):
+            reason = f"[{self._session_label}] {where} 命中 PerimeterX 封鎖頁，停止 poll"
+            self.last_error = reason
+            raise PerimeterXBlockedError(reason)
 
     @staticmethod
     def _build_submit_timing(
@@ -625,7 +638,12 @@ class TixcraftApiBot(TixcraftBot):
         follow_redirects: bool = False,
     ) -> curl_requests.Response:
         """GET 請求，自動加 Referer；需要時才 follow 302。"""
-        headers = {}
+        headers = {
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-User": "?1",
+        }
         if referer:
             headers["Referer"] = referer
         resp = await self._http.get(url, headers=headers)
@@ -633,13 +651,29 @@ class TixcraftApiBot(TixcraftBot):
         if follow_redirects and resp.status_code in (301, 302):
             loc = self._absolute_url(resp.headers.get("Location", ""))
             if loc:
-                resp = await self._http.get(loc, headers={"Referer": url})
+                resp = await self._http.get(loc, headers={**headers, "Referer": url})
                 self._trace_api_response(resp, note="follow_redirect")
         return resp
 
-    async def _api_post(self, url: str, data: dict, referer: str = "") -> curl_requests.Response:
-        """POST 請求"""
-        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    async def _api_post(
+        self, url: str, data: dict, referer: str = "", *, is_ajax: bool = False
+    ) -> curl_requests.Response:
+        """POST 請求。is_ajax=True 時帶 AJAX 指紋，否則帶表單導航指紋。"""
+        if is_ajax:
+            headers = {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+            }
+        else:
+            headers = {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-User": "?1",
+            }
         if referer:
             headers["Referer"] = referer
         resp = await self._http.post(url, data=data, headers=headers)
@@ -883,6 +917,8 @@ class TixcraftApiBot(TixcraftBot):
             return await self._api_loop()
         except LoginExpiredError:
             raise  # 讓上層處理通知
+        except PerimeterXBlockedError:
+            raise  # 讓 CLI 印出換 IP 指引，不要吞掉
         except Exception:
             logger.exception("API 搶票流程發生錯誤")
             return False
@@ -906,8 +942,7 @@ class TixcraftApiBot(TixcraftBot):
                 # ── Step 1: 場次選擇 ──
                 area_url = await self._select_game_api(initial_url)
                 if not area_url:
-                    # API 模式下，未開賣時的輪詢可以極快 (0.1 ~ 0.3 秒)
-                    await asyncio.sleep(random.uniform(0.1, 0.3))
+                    await asyncio.sleep(random.uniform(0.8, 1.5))
                     continue
 
             if area_url:
@@ -964,12 +999,15 @@ class TixcraftApiBot(TixcraftBot):
             raise
 
         status_code = getattr(resp, "status_code", 200)
+        # PerimeterX 封鎖頁常帶 401/403，先檢 html 才不會被 BLOCKED_STATUS_CODES 路徑吞掉
+        html = getattr(resp, "text", "") or ""
+        self._raise_if_blocked(html, where="step1 場次頁")
+
         if status_code in BLOCKED_STATUS_CODES:
             await self._handle_game_page_blocked(game_url, status_code)
             return []
 
         self._game_block_streak = 0
-        html = resp.text
 
         if detect_coming_soon(html):
             logger.info("API: 即將開賣，等待刷新...")
@@ -1013,6 +1051,7 @@ class TixcraftApiBot(TixcraftBot):
         """處理驗證頁，回傳下一步 URL"""
         resp = await self._api_get(verify_url, follow_redirects=True)
         html = resp.text
+        self._raise_if_blocked(html, where="step2 驗證頁")
 
         info = parse_verify_page(html)
         answer = info.get("answer")
@@ -1036,7 +1075,7 @@ class TixcraftApiBot(TixcraftBot):
             check_url = verify_url.replace("/ticket/verify/", "/ticket/check-code/")
 
         post_data = {"_csrf": csrf, "checkCode": answer}
-        resp = await self._api_post(check_url, post_data, referer=verify_url)
+        resp = await self._api_post(check_url, post_data, referer=verify_url, is_ajax=True)
 
         if resp.status_code in (301, 302):
             loc = resp.headers.get("Location", "")
@@ -1068,8 +1107,10 @@ class TixcraftApiBot(TixcraftBot):
         """GET 區域頁，選擇可用區域，回傳 ticket URL"""
         resp = await self._api_get(area_url, follow_redirects=True)
         html = resp.text
+        self._raise_if_blocked(html, where="step3 區域頁")
 
         area_info = parse_area_list(html)
+        sold_out = area_info["sold_out"]
         import re as _re
         _skip_re = _re.compile(r'身心障礙|身障|輪椅|wheelchair|殘障|站區|搖滾站', _re.IGNORECASE)
         available = [a for a in area_info["available"] if not _skip_re.search(a["text"])]
@@ -1079,22 +1120,50 @@ class TixcraftApiBot(TixcraftBot):
             logger.warning("API: %s", self.last_error)
             return None
 
-        # 找匹配 area_keyword 的區域
-        target = None
+        # 建立候選區域清單：
+        # 1) 先放符合 area_keyword 的可用區域
+        # 2) 再接其他可用區域（供 fallback/輪替）
+        candidates = list(available)
         area_kw = self.event.area_keyword
         if area_kw:
-            for a in available:
-                if matches_any_keyword(a["text"], area_kw):
-                    target = a
-                    break
+            matched = [a for a in available if matches_any_keyword(a["text"], area_kw)]
+            if not matched:
+                sold_out_hits = [text for text in sold_out if matches_any_keyword(text, area_kw)]
+                if sold_out_hits:
+                    logger.warning(
+                        "API: 步驟2 區域：指定區域已售完 (%s)，fallback 至其他可用區域",
+                        area_kw,
+                    )
+                else:
+                    logger.warning(
+                        "API: 步驟2 區域：找不到符合關鍵字的可用區域 (%s)，fallback 至其他可用區域",
+                        area_kw,
+                    )
+            else:
+                matched_hrefs = {a.get("href", "") for a in matched}
+                fallback = [a for a in available if a.get("href", "") not in matched_hrefs]
+                candidates = matched + fallback
 
-        if not target:
-            target = available[0]
+        if not candidates:
+            self.last_error = f"步驟2 區域：找不到可用區域 ({area_info['total']} 區)"
+            logger.warning("API: %s", self.last_error)
+            return None
+
+        # 同場次內依序輪替可用區域：失敗後下一輪會自動嘗試下一區
+        next_idx = self._area_rotation_next_index.get(area_url, 0) % len(candidates)
+        target = candidates[next_idx]
+        self._area_rotation_next_index[area_url] = (next_idx + 1) % len(candidates)
 
         href = target["href"]
         if href.startswith("/"):
             href = f"{BASE}{href}"
-        logger.info("API: 選擇區域: %s → %s", target["text"][:40], href)
+        logger.info(
+            "API: 選擇區域(%d/%d): %s → %s",
+            next_idx + 1,
+            len(candidates),
+            target["text"][:40],
+            href,
+        )
         return href
 
     # ── Step 4: 結帳 (全 API POST) ───────────────────────────
@@ -1106,6 +1175,7 @@ class TixcraftApiBot(TixcraftBot):
         resp = await self._api_get(ticket_url, follow_redirects=True)
         ticket_page_loaded_at = time.perf_counter()
         html = resp.text
+        self._raise_if_blocked(html, where="step4 訂票頁")
 
         # debug: 存 ticket 頁 HTML
         try:
@@ -1400,6 +1470,7 @@ class TixcraftApiBot(TixcraftBot):
             for poll in range(100):  # 最多 30 秒 (100 * 0.3s)
                 resp = await self._api_get(current_url, referer=referer)
                 html = resp.text
+                self._raise_if_blocked(html, where="step5 結帳輪詢")
 
                 # 被踢回 → 失敗
                 if resp.status_code in (301, 302):
@@ -1618,6 +1689,9 @@ class TixcraftApiBot(TixcraftBot):
                 consecutive_errors = 0
                 loc = self._absolute_url(resp.headers.get("Location", ""))
 
+                # PerimeterX 封鎖頁常帶 401/403，先檢 html 避免進入 backoff 迴圈
+                self._raise_if_blocked(getattr(resp, "text", "") or "", where="watch 區域頁")
+
                 if resp.status_code in BLOCKED_STATUS_CODES:
                     current_target, backoff = await self._handle_watch_forbidden(
                         game_url,
@@ -1739,6 +1813,8 @@ class TixcraftApiBot(TixcraftBot):
                 raise
             except LoginExpiredError:
                 raise  # 讓 TG bot 處理通知
+            except PerimeterXBlockedError:
+                raise  # 讓 CLI 印出換 IP 指引，不要吞掉
             except Exception as exc:
                 if self._is_proxy_transport_error(exc):
                     await self._handle_proxy_transport_error(area_url, exc)
@@ -1769,7 +1845,7 @@ class TixcraftApiBot(TixcraftBot):
             if "/verify/" in area_url:
                 area_url = await self._handle_verify_api(area_url)
             return area_url
-        except (LoginExpiredError, SessionFailoverRequiredError):
+        except (LoginExpiredError, SessionFailoverRequiredError, PerimeterXBlockedError):
             raise
         except Exception:
             logger.exception("API: 導航到區域頁失敗")
@@ -1787,7 +1863,7 @@ class TixcraftApiBot(TixcraftBot):
                 if area_url:
                     results.append({"text": candidate["text"], "href": area_url})
             return results
-        except (LoginExpiredError, SessionFailoverRequiredError):
+        except (LoginExpiredError, SessionFailoverRequiredError, PerimeterXBlockedError):
             raise
         except Exception:
             logger.exception("API: 導航到多個區域頁失敗")

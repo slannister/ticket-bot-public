@@ -959,6 +959,168 @@ async def test_select_game_candidates_api_can_filter_single_keyword():
 
 
 @pytest.mark.asyncio
+async def test_select_area_api_falls_back_to_other_available_area_when_keyword_area_is_sold_out(monkeypatch):
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver"),
+        events=[
+            EventConfig(
+                name="IVE",
+                platform="tixcraft",
+                url="https://tixcraft.com/activity/game/26_ive",
+                area_keyword="C21",
+            )
+        ],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+
+    async def fake_api_get(url, follow_redirects=True):
+        return SimpleNamespace(text="<html></html>")
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(
+        "ticket_bot.platforms.tixcraft_api.parse_area_list",
+        lambda _html: {
+            "available": [
+                {"text": "A12 熱賣中", "href": "/ticket/ticket/26_ive/22287/1/1"},
+                {"text": "B10 熱賣中", "href": "/ticket/ticket/26_ive/22287/1/2"},
+            ],
+            "sold_out": ["C21 已售完"],
+            "total": 3,
+        },
+    )
+
+    selected = await bot._select_area_api("https://tixcraft.com/ticket/area/26_ive/22287")
+
+    assert selected == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/1"
+    assert bot.last_error == ""
+
+
+@pytest.mark.asyncio
+async def test_select_area_api_falls_back_to_other_available_area_when_keyword_area_not_found(monkeypatch):
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver"),
+        events=[
+            EventConfig(
+                name="IVE",
+                platform="tixcraft",
+                url="https://tixcraft.com/activity/game/26_ive",
+                area_keyword="Z99",
+            )
+        ],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+
+    async def fake_api_get(url, follow_redirects=True):
+        return SimpleNamespace(text="<html></html>")
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(
+        "ticket_bot.platforms.tixcraft_api.parse_area_list",
+        lambda _html: {
+            "available": [
+                {"text": "A12 熱賣中", "href": "/ticket/ticket/26_ive/22287/1/1"},
+                {"text": "B10 熱賣中", "href": "/ticket/ticket/26_ive/22287/1/2"},
+            ],
+            "sold_out": ["C21 已售完"],
+            "total": 3,
+        },
+    )
+
+    selected = await bot._select_area_api("https://tixcraft.com/ticket/area/26_ive/22287")
+
+    assert selected == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/1"
+    assert bot.last_error == ""
+
+
+@pytest.mark.asyncio
+async def test_select_area_api_rotates_available_areas_within_same_area_url(monkeypatch):
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver"),
+        events=[
+            EventConfig(
+                name="IVE",
+                platform="tixcraft",
+                url="https://tixcraft.com/activity/game/26_ive",
+                area_keyword="",
+            )
+        ],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+
+    async def fake_api_get(url, follow_redirects=True):
+        return SimpleNamespace(text="<html></html>")
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(
+        "ticket_bot.platforms.tixcraft_api.parse_area_list",
+        lambda _html: {
+            "available": [
+                {"text": "A12 熱賣中", "href": "/ticket/ticket/26_ive/22287/1/1"},
+                {"text": "B10 熱賣中", "href": "/ticket/ticket/26_ive/22287/1/2"},
+                {"text": "C05 熱賣中", "href": "/ticket/ticket/26_ive/22287/1/3"},
+            ],
+            "sold_out": [],
+            "total": 3,
+        },
+    )
+
+    area_url = "https://tixcraft.com/ticket/area/26_ive/22287"
+    selected1 = await bot._select_area_api(area_url)
+    selected2 = await bot._select_area_api(area_url)
+    selected3 = await bot._select_area_api(area_url)
+    selected4 = await bot._select_area_api(area_url)
+
+    assert selected1 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/1"
+    assert selected2 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/2"
+    assert selected3 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/3"
+    assert selected4 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/1"
+
+
+@pytest.mark.asyncio
+async def test_select_area_api_rotates_from_keyword_match_to_other_available_areas(monkeypatch):
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver"),
+        events=[
+            EventConfig(
+                name="IVE",
+                platform="tixcraft",
+                url="https://tixcraft.com/activity/game/26_ive",
+                area_keyword="C21",
+            )
+        ],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+
+    async def fake_api_get(url, follow_redirects=True):
+        return SimpleNamespace(text="<html></html>")
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(
+        "ticket_bot.platforms.tixcraft_api.parse_area_list",
+        lambda _html: {
+            "available": [
+                {"text": "A12 熱賣中", "href": "/ticket/ticket/26_ive/22287/1/1"},
+                {"text": "C21 熱賣中", "href": "/ticket/ticket/26_ive/22287/1/21"},
+                {"text": "B10 熱賣中", "href": "/ticket/ticket/26_ive/22287/1/2"},
+            ],
+            "sold_out": [],
+            "total": 3,
+        },
+    )
+
+    area_url = "https://tixcraft.com/ticket/area/26_ive/22287"
+    selected1 = await bot._select_area_api(area_url)
+    selected2 = await bot._select_area_api(area_url)
+    selected3 = await bot._select_area_api(area_url)
+    selected4 = await bot._select_area_api(area_url)
+
+    assert selected1 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/21"
+    assert selected2 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/1"
+    assert selected3 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/2"
+    assert selected4 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/21"
+
+
+@pytest.mark.asyncio
 async def test_build_multi_date_watch_targets_keeps_missing_dates():
     config = AppConfig(
         browser=BrowserConfig(engine="nodriver"),

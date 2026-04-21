@@ -12,6 +12,17 @@ from ticket_bot.config import load_config
 logger = logging.getLogger(__name__)
 
 
+def _print_blocked_hint(label: str, reason: str) -> None:
+    """IP 被 PerimeterX 擋下時的終端指引。"""
+    click.echo(f"\n[{label}] ❌ IP 已被 tixcraft 風控系統（PerimeterX）擋下")
+    click.echo(f"    原因: {reason}")
+    click.echo("    處置步驟:")
+    click.echo("      1. 換 IP：重啟數據機/分享器，或切到手機熱點")
+    click.echo("      2. 清除 chrome_profile 裡的 _px*、pxhd、_pxvid cookies（或整個 profile）")
+    click.echo("      3. 換 IP 後先用瀏覽器手動逛拓元 5–10 分鐘再啟動 bot")
+    click.echo("    （繼續 poll 只會讓 IP 被列得更死，已自動停止本輪搶票）\n")
+
+
 def _create_platform_bot(cfg, ev, session, use_api: bool = False):
     if ev.platform == "kktix":
         from ticket_bot.platforms.kktix import KKTIXBot
@@ -93,7 +104,11 @@ async def _run_single_session(cfg, ev, session, dry_run: bool, use_api: bool = F
             return success
     except Exception as exc:
         from ticket_bot.platforms.tixcraft import LoginRequiredError
+        from ticket_bot.platforms.tixcraft_api import PerimeterXBlockedError
 
+        if isinstance(exc, PerimeterXBlockedError):
+            _print_blocked_hint(label, str(exc))
+            return False
         if isinstance(exc, LoginRequiredError):
             click.echo(f"[{label}] 登入未完成，run 已中止；請完成登入後重試")
             logger.warning("[%s] run 因登入 gate 失敗而中止: %s", label, exc)
@@ -190,7 +205,12 @@ async def _watch_with_session(cfg, ev, session, interval: float) -> bool:
         return success
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except Exception as exc:
+        from ticket_bot.platforms.tixcraft_api import PerimeterXBlockedError
+
+        if isinstance(exc, PerimeterXBlockedError):
+            _print_blocked_hint(f"{ev.name}/{session.name}", str(exc))
+            return False
         logger.exception("[%s][%s] watch 發生錯誤", ev.name, session.name)
         return False
     finally:
@@ -481,7 +501,10 @@ def watch(ctx, event, date_kw, area_kw, ticket_count, interval, parallel):
     sessions = cfg.sessions
 
     async def _watch():
-        from ticket_bot.platforms.tixcraft_api import SessionFailoverRequiredError
+        from ticket_bot.platforms.tixcraft_api import (
+            PerimeterXBlockedError,
+            SessionFailoverRequiredError,
+        )
 
         watch_plan = _plan_watch_targets(targets, sessions, parallel)
 
@@ -537,6 +560,9 @@ def watch(ctx, event, date_kw, area_kw, ticket_count, interval, parallel):
                     session_index = next_index
                     await asyncio.sleep(1.0)
                     continue
+                except PerimeterXBlockedError as exc:
+                    _print_blocked_hint(f"{ev.name}/{sess.name}", str(exc))
+                    break
                 except KeyboardInterrupt:
                     click.echo("\n已停止監測")
                     break
@@ -592,6 +618,7 @@ def countdown(ctx, event, parallel):
 
     async def _countdown():
         from ticket_bot.platforms.tixcraft import TixcraftBot
+        from ticket_bot.platforms.tixcraft_api import PerimeterXBlockedError
         from ticket_bot.utils.timer import countdown_activate
         import time as _time
 
@@ -675,6 +702,7 @@ def countdown(ctx, event, parallel):
                     round_count += 1
                     use_api = cfg.browser.api_mode != "off"
                     watch_bot = _create_platform_bot(cfg, ev, bots[0][1], use_api=use_api)
+                    success = False
                     try:
                         success = await watch_bot.watch(interval=5.0)
                         if success:
@@ -687,6 +715,9 @@ def countdown(ctx, event, parallel):
                         else:
                             click.echo("watch 搶票失敗，重試...")
                             continue
+                    except PerimeterXBlockedError as exc:
+                        _print_blocked_hint(f"{ev.name}/countdown", str(exc))
+                        break
                     except KeyboardInterrupt:
                         click.echo("\n已停止")
                         break

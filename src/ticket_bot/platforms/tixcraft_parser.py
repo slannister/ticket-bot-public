@@ -241,6 +241,24 @@ def detect_coming_soon(html: str) -> bool:
     ))
 
 
+_BLOCKED_PAGE_PATTERN = re.compile(
+    r"Your Browsing Activity Has Been Paused"
+    r"|browsing activity has been paused"
+    r"|detected unusual behavior on (?:either )?your network or your browser",
+    re.IGNORECASE,
+)
+
+
+def detect_blocked_page(html: str) -> bool:
+    """偵測 PerimeterX / HUMAN Security 的 IP 層級封鎖頁。
+
+    命中時表示目前出口 IP 已被拓元風控擋下，再 poll 只會讓 IP 被列得更死。
+    """
+    if not html:
+        return False
+    return bool(_BLOCKED_PAGE_PATTERN.search(html))
+
+
 def detect_login_required(html: str, url: str = "") -> bool:
     """偵測是否需要登入"""
     if "login" in url or "facebook.com" in url or "accounts.google.com" in url:
