@@ -3,7 +3,35 @@ import signal
 
 import pytest
 
+from ticket_bot.browser import nodriver_engine as nodriver_engine_module
 from ticket_bot.browser.nodriver_engine import NodriverEngine
+
+
+def test_patch_nodriver_cdp_parse_noise_swallows_extra_info_keyerror(monkeypatch):
+    import nodriver.cdp.util as cdp_util
+
+    calls: list[str] = []
+
+    def fake_parse_json_event(message):
+        calls.append(str(message.get("method", "")))
+        raise KeyError("sameParty")
+
+    monkeypatch.setattr(cdp_util, "parse_json_event", fake_parse_json_event)
+    monkeypatch.setattr(nodriver_engine_module, "_NODRIVER_PARSE_PATCHED", False)
+
+    nodriver_engine_module._patch_nodriver_cdp_parse_noise()
+
+    # Noisy ExtraInfo event should be swallowed.
+    result = cdp_util.parse_json_event(
+        {"method": "Network.requestWillBeSentExtraInfo", "params": {}}
+    )
+    assert result is None
+
+    # Non-ExtraInfo event should still raise, preserving real parse issues.
+    with pytest.raises(KeyError):
+        cdp_util.parse_json_event({"method": "Page.loadEventFired", "params": {}})
+
+    assert calls == ["Network.requestWillBeSentExtraInfo", "Page.loadEventFired"]
 
 
 @pytest.mark.asyncio

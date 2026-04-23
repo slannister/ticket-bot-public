@@ -40,6 +40,7 @@ MAX_FORBIDDEN_BACKOFF = 8.0
 BLOCKED_STATUS_CODES = (401, 403)
 SESSION_FAILOVER_BLOCK_STREAK = 20
 SESSION_FAILOVER_PROXY_ERROR_STREAK = 3
+ORDER_BLOCKED_ERROR_CODE = "ORDER_BLOCKED_403"
 # 這些 cookie 直接決定登入態；API 模式不得覆寫瀏覽器既有值，避免污染 chrome_profile。
 SENSITIVE_BROWSER_AUTH_COOKIES = {"TIXUISID", "BID", "eps_sid", "_csrf"}
 
@@ -886,6 +887,43 @@ class TixcraftApiBot(TixcraftBot):
             note=note,
         )
 
+    def _is_order_blocked_error(self) -> bool:
+        return (self.last_error or "").startswith(f"{ORDER_BLOCKED_ERROR_CODE}:")
+
+    def _set_order_blocked_error(self, blocked_url: str, *, stage: str) -> None:
+        self.last_error = (
+            f"{ORDER_BLOCKED_ERROR_CODE}: 步驟4 Sit tight："
+            f"{stage} 命中 Browsing Activity 封鎖頁 ({blocked_url})"
+        )
+        logger.warning("API: %s", self.last_error)
+
+    async def _is_browser_blocked_page(self) -> bool:
+        if not self.page:
+            return False
+        try:
+            html = await self.page.evaluate("document.documentElement.outerHTML")
+        except Exception:
+            return False
+        if not isinstance(html, str):
+            html = str(html or "")
+        return detect_blocked_page(html)
+
+    async def _mark_order_blocked_if_detected(self, *, stage: str, url_hint: str = "") -> bool:
+        current_url = url_hint
+        try:
+            current_url = await self._current_url()
+        except Exception:
+            pass
+
+        observed_url = current_url or url_hint
+        if "/ticket/order" not in observed_url:
+            return False
+        if not await self._is_browser_blocked_page():
+            return False
+
+        self._set_order_blocked_error(observed_url, stage=stage)
+        return True
+
     # ── Full API 模式 run() ───────────────────────────────────
 
     async def run(self) -> bool:
@@ -942,7 +980,7 @@ class TixcraftApiBot(TixcraftBot):
                 # ── Step 1: 場次選擇 ──
                 area_url = await self._select_game_api(initial_url)
                 if not area_url:
-                    await asyncio.sleep(random.uniform(0.8, 1.5))
+                    await asyncio.sleep(random.uniform(1.5, 2.8))
                     continue
 
             if area_url:
@@ -963,7 +1001,14 @@ class TixcraftApiBot(TixcraftBot):
             if success:
                 logger.info("🎉 搶票成功！請盡速完成付款")
                 return True
-            
+
+            if self._is_order_blocked_error():
+                logger.error(
+                    "API 結帳命中 %s，停止本次 full run（避免盲重試）",
+                    ORDER_BLOCKED_ERROR_CODE,
+                )
+                return False
+
             logger.warning("API 結帳失敗，回退至場次頁重試")
             await self.page.sleep(0.5)
 
@@ -1296,6 +1341,12 @@ class TixcraftApiBot(TixcraftBot):
                         await self.page.goto(redirect_url)
                     except Exception:
                         pass
+                    if await self._mark_order_blocked_if_detected(
+                        stage="POST 301 後首個 order 載入",
+                        url_hint=redirect_url,
+                    ):
+                        await self._restore_browser_auth_cookies(auth_snapshot)
+                        return False
                     # 用瀏覽器版的 _handle_order（繼承自 TixcraftBot）
                     await self._handle_order()
                     await self.page.sleep(2.0)
@@ -1304,6 +1355,12 @@ class TixcraftApiBot(TixcraftBot):
                     except Exception:
                         logger.info("🎉 搶票流程完成，請完成付款！")
                         return True
+                    if await self._mark_order_blocked_if_detected(
+                        stage="Sit tight 處理後 order 載入",
+                        url_hint=final_url,
+                    ):
+                        await self._restore_browser_auth_cookies(auth_snapshot)
+                        return False
                     # 判斷結果
                     fail_back = ["/ticket/area/", "/ticket/ticket/", "/activity/game/"]
                     if any(p in final_url for p in fail_back) or final_url.rstrip("/").endswith("tixcraft.com"):
@@ -1927,6 +1984,12 @@ class TixcraftApiBot(TixcraftBot):
         url = await self.page.current_url()
         success = await self._fill_ticket_form_api(url)
         if not success:
+            if self._is_order_blocked_error():
+                logger.error(
+                    "API 結帳命中 %s，略過瀏覽器 fallback（避免盲重試）",
+                    ORDER_BLOCKED_ERROR_CODE,
+                )
+                return
             err_text = (self.last_error or "").lower()
             if any(keyword in err_text for keyword in ("登入", "login", "cookie 過期", "session")):
                 logger.warning("API 結帳偵測登入失效，回到登入 gate 重新驗證")

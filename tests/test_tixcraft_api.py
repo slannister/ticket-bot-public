@@ -10,6 +10,7 @@ import pytest
 from ticket_bot.config import AppConfig, BrowserConfig, EventConfig, ProxyConfig, SessionConfig
 from ticket_bot.platforms.tixcraft_api import (
     DEFAULT_API_USER_AGENT,
+    ORDER_BLOCKED_ERROR_CODE,
     SessionFailoverRequiredError,
     TixcraftApiBot,
 )
@@ -284,6 +285,99 @@ async def test_fill_ticket_form_api_restores_auth_snapshot_when_redirected_to_lo
 
 
 @pytest.mark.asyncio
+async def test_fill_ticket_form_api_marks_order_blocked_403_and_stops_before_handle_order(monkeypatch):
+    class FakePage:
+        def __init__(self):
+            self.synced = []
+            self.url = "https://tixcraft.com/ticket/order"
+
+        async def get_all_cookies(self):
+            return [
+                {"name": "TIXUISID", "value": "sid-before"},
+                {"name": "_csrf", "value": "csrf-before"},
+                {"name": "__cflb", "value": "edge-before"},
+            ]
+
+        async def set_cookies(self, cookies):
+            self.synced.extend(cookies)
+
+        async def goto(self, url):
+            self.url = url
+
+        async def sleep(self, _seconds):
+            return None
+
+        async def current_url(self):
+            return self.url
+
+        async def evaluate(self, expression):
+            if expression == "document.documentElement.outerHTML":
+                return (
+                    "<h1>Your Browsing Activity Has Been Paused</h1>"
+                    "<p>We've detected unusual behavior on either your network or your browser.</p>"
+                )
+            return None
+
+    class FakeResp:
+        def __init__(self, *, text="", status_code=200, headers=None, url="https://tixcraft.com/ticket/ticket/demo"):
+            self.text = text
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.url = url
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="checkout"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    bot._http = SimpleNamespace(cookies={"__cflb": "edge-from-api"})
+
+    ticket_html = """
+    <form>
+      <input type="hidden" name="_csrf" value="token-1" />
+      <select name="TicketForm[ticketPrice][0]">
+        <option value="0">0</option>
+        <option value="1">1</option>
+      </select>
+    </form>
+    """
+
+    calls = {"handle_order": 0}
+
+    async def fake_api_get(_url, referer="", follow_redirects=False):
+        return FakeResp(text=ticket_html, status_code=200, url="https://tixcraft.com/ticket/ticket/demo")
+
+    async def fake_api_post(_url, _data, referer=""):
+        return FakeResp(status_code=302, headers={"Location": "/ticket/order"})
+
+    async def fake_solve_captcha(_referer_url):
+        return "abcd"
+
+    async def fake_handle_order():
+        calls["handle_order"] += 1
+
+    async def fake_write_checkout_relay(_checkout_url):
+        return None
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(bot, "_api_post", fake_api_post)
+    monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
+    monkeypatch.setattr(bot, "_handle_order", fake_handle_order)
+    monkeypatch.setattr(bot, "_write_checkout_relay", fake_write_checkout_relay)
+
+    ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
+
+    assert ok is False
+    assert bot.last_error.startswith(f"{ORDER_BLOCKED_ERROR_CODE}:")
+    assert calls["handle_order"] == 0
+    synced_names = [cookie["name"] for cookie in bot.page.synced]
+    assert "__cflb" in synced_names
+    assert "TIXUISID" in synced_names
+    assert "_csrf" in synced_names
+
+
+@pytest.mark.asyncio
 async def test_close_restores_auth_cookie_baseline_when_current_page_requires_login():
     class FakePage:
         def __init__(self):
@@ -402,6 +496,36 @@ async def test_full_run_uses_ensure_login_gate(monkeypatch):
 
     assert ok is True
     assert called["gate"] == 1
+
+
+@pytest.mark.asyncio
+async def test_api_loop_stops_retry_when_order_blocked_403(monkeypatch):
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/ticket/ticket/demo/1/1")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    attempts = {"fill": 0}
+
+    async def fake_ensure_session():
+        return None
+
+    async def fake_fill(_ticket_url: str):
+        attempts["fill"] += 1
+        bot.last_error = (
+            f"{ORDER_BLOCKED_ERROR_CODE}: 步驟4 Sit tight："
+            "POST 301 後首個 order 載入 命中 Browsing Activity 封鎖頁 "
+            "(https://tixcraft.com/ticket/order)"
+        )
+        return False
+
+    monkeypatch.setattr(bot, "_ensure_session", fake_ensure_session)
+    monkeypatch.setattr(bot, "_fill_ticket_form_api", fake_fill)
+
+    ok = await bot._api_loop()
+
+    assert ok is False
+    assert attempts["fill"] == 1
 
 
 @pytest.mark.asyncio

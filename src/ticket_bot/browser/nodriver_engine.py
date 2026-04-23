@@ -18,6 +18,50 @@ _RETRYABLE_STARTUP_ERRORS = (
     "Failed to connect to browser",
     "Connection refused",
 )
+_NODRIVER_PARSE_PATCHED = False
+_NODRIVER_EXTRA_INFO_METHODS = {
+    "Network.requestWillBeSentExtraInfo",
+    "Network.responseReceivedExtraInfo",
+}
+
+
+def _patch_nodriver_cdp_parse_noise() -> None:
+    """Silence known nodriver CDP schema mismatch noise on Chromium newer fields.
+
+    Newer Chromium builds may include fields such as `sameParty` and
+    `privateNetworkRequestPolicy` in `Network.*ExtraInfo` events. Older nodriver
+    event models can raise `KeyError` during parsing, which then dumps very large
+    raw event payloads (including cookie/header blobs) into logs.
+    """
+    global _NODRIVER_PARSE_PATCHED
+    if _NODRIVER_PARSE_PATCHED:
+        return
+    try:
+        import nodriver.cdp.util as cdp_util
+    except Exception:
+        return
+
+    original_parse = getattr(cdp_util, "parse_json_event", None)
+    if not callable(original_parse):
+        return
+    if getattr(original_parse, "__ticket_bot_patched__", False):
+        _NODRIVER_PARSE_PATCHED = True
+        return
+
+    def _safe_parse_json_event(message: dict[str, Any]) -> Any:
+        method = ""
+        if isinstance(message, dict):
+            method = str(message.get("method", ""))
+        try:
+            return original_parse(message)
+        except KeyError:
+            if method in _NODRIVER_EXTRA_INFO_METHODS:
+                return None
+            raise
+
+    setattr(_safe_parse_json_event, "__ticket_bot_patched__", True)
+    cdp_util.parse_json_event = _safe_parse_json_event
+    _NODRIVER_PARSE_PATCHED = True
 
 # ── 反偵測 stealth 腳本 ──────────────────────────────────────
 STEALTH_JS = """
@@ -467,6 +511,7 @@ class NodriverEngine(BrowserEngine):
         extra_args: list[str] | None = None,
     ) -> None:
         import platform
+        _patch_nodriver_cdp_parse_noise()
         browser_args = list(extra_args or [])
         browser_args.extend([
             "--disable-blink-features=AutomationControlled",
