@@ -826,22 +826,38 @@ class TixcraftApiBot(TixcraftBot):
         except Exception:
             logger.exception("寫出 checkout relay 失敗")
 
-    async def _sync_cookies_to_browser(self) -> None:
-        """將 HTTP client 的 cookie 同步回瀏覽器（引擎無關）"""
+    async def _sync_cookies_to_browser(self, *, include_auth: bool = False) -> None:
+        """將 HTTP client 的 cookie 同步回瀏覽器（引擎無關）。
+
+        include_auth=True 只用於 API POST 已建立 pending order 後的 handoff。
+        該訂單綁在 API session 的 TIXUISID/BID/_csrf 等 cookie 上；若瀏覽器
+        沿用舊登入 cookie 去讀 /ticket/order，伺服器會看不到這筆 pending order
+        並可能回 403。
+        """
         if not self._http or not self.page:
             return
         cookies = []
         skipped_auth = []
+        synced_auth = []
         for k, v in self._http.cookies.items():
-            # 敏感登入 cookie 永遠保留瀏覽器原值，避免 API 流程把 profile 登入態覆蓋掉。
             if k in SENSITIVE_BROWSER_AUTH_COOKIES:
-                skipped_auth.append(k)
+                if include_auth:
+                    cookies.append({"name": k, "value": v, "url": "https://tixcraft.com"})
+                    synced_auth.append(k)
+                else:
+                    # 一般同步仍保留瀏覽器原值，避免 API 流程把 profile 登入態覆蓋掉。
+                    skipped_auth.append(k)
                 continue
             cookies.append({"name": k, "value": v, "url": "https://tixcraft.com"})
         if skipped_auth:
             logger.info(
                 "略過同步敏感登入 cookie: %s",
                 ", ".join(sorted(set(skipped_auth))),
+            )
+        if synced_auth:
+            logger.info(
+                "同步 API session 的登入 cookie 到瀏覽器（pending order handoff）: %s",
+                ", ".join(sorted(set(synced_auth))),
             )
         if cookies:
             logger.info("正在同步 %d 個 Cookie 至瀏覽器...", len(cookies))
@@ -980,7 +996,7 @@ class TixcraftApiBot(TixcraftBot):
                 # ── Step 1: 場次選擇 ──
                 area_url = await self._select_game_api(initial_url)
                 if not area_url:
-                    await asyncio.sleep(random.uniform(1.5, 2.8))
+                    await asyncio.sleep(random.uniform(0.8, 1.5))
                     continue
 
             if area_url:
@@ -1008,6 +1024,14 @@ class TixcraftApiBot(TixcraftBot):
                     ORDER_BLOCKED_ERROR_CODE,
                 )
                 return False
+
+            err_text = (self.last_error or "").lower()
+            if any(keyword in err_text for keyword in ("登入", "login", "cookie 過期", "session")):
+                logger.warning("API 結帳偵測登入失效，重新驗證登入並重建 API session")
+                await self.ensure_login_gate()
+                await self._wait_for_browser_session_ready()
+                await self._init_http()
+                continue
 
             logger.warning("API 結帳失敗，回退至場次頁重試")
             await self.page.sleep(0.5)
@@ -1213,6 +1237,64 @@ class TixcraftApiBot(TixcraftBot):
 
     # ── Step 4: 結帳 (全 API POST) ───────────────────────────
 
+    async def _fill_ticket_form_with_browser_session(self, ticket_url: str) -> bool:
+        """API session 缺登入態時，改用瀏覽器 session 送出票券表單。"""
+        if not self.page:
+            self.last_error = "步驟3：瀏覽器尚未啟動，無法用瀏覽器 session 送單"
+            return False
+
+        logger.warning(
+            "API 票頁顯示未登入，改用瀏覽器 session 送單（通常是 nodriver 無法匯出 HttpOnly 登入 cookie）"
+        )
+        try:
+            await self.page.goto(ticket_url)
+            await self.page.sleep(0.2)
+        except Exception as exc:
+            self.last_error = f"步驟3：瀏覽器開啟票頁失敗 ({exc})"
+            logger.warning("API: %s", self.last_error)
+            return False
+
+        try:
+            current_url = await self._current_url()
+        except Exception:
+            current_url = ticket_url
+
+        if await self._is_login_required(current_url):
+            self.last_error = f"步驟3：瀏覽器 session 也需要登入 ({current_url})"
+            logger.warning("API: %s", self.last_error)
+            return False
+
+        await TixcraftBot._fill_ticket_form(self)
+        await self.page.sleep(1.0)
+
+        try:
+            final_url = await self._current_url()
+        except Exception:
+            logger.info("🎉 瀏覽器 session 送單完成，請完成付款！")
+            return True
+
+        if "/login" in final_url or await self._is_login_required(final_url):
+            self.last_error = f"步驟4 Sit tight：被導到登入頁 ({final_url})"
+            logger.warning("API: %s", self.last_error)
+            return False
+
+        fail_back = ["/ticket/area/", "/ticket/ticket/", "/activity/game/"]
+        if any(p in final_url for p in fail_back) or final_url.rstrip("/").endswith("tixcraft.com"):
+            if "/ticket/ticket/" in final_url:
+                self.last_error = f"步驟3：驗證碼錯誤或送單失敗，被導回票頁 ({final_url})"
+            else:
+                self.last_error = f"步驟3：送單失敗，被導回 {final_url}"
+            logger.warning("瀏覽器 session 送單後被踢回: %s", final_url)
+            return False
+
+        success_patterns = ["/ticket/order", "/ticket/checkout", "/ticket/payment"]
+        if any(p in final_url for p in success_patterns) or "tixcraft.com" not in final_url:
+            logger.info("🎉 瀏覽器 session 送單完成 (URL: %s)，請完成付款！", final_url)
+            return True
+
+        logger.warning("瀏覽器 session 送單後停在未知頁面: %s", final_url)
+        return False
+
     async def _fill_ticket_form_api(self, ticket_url: str) -> bool:
         """完全使用 API 提交訂票單，不依賴瀏覽器 UI"""
         ticket_started_at = time.perf_counter()
@@ -1221,6 +1303,11 @@ class TixcraftApiBot(TixcraftBot):
         ticket_page_loaded_at = time.perf_counter()
         html = resp.text
         self._raise_if_blocked(html, where="step4 訂票頁")
+
+        if detect_login_required(html, str(resp.url)):
+            self.last_error = "步驟3：API session 未登入，需要改用瀏覽器 session"
+            logger.warning("API: %s", self.last_error)
+            return await self._fill_ticket_form_with_browser_session(ticket_url)
 
         # debug: 存 ticket 頁 HTML
         try:
@@ -1336,7 +1423,7 @@ class TixcraftApiBot(TixcraftBot):
                     auth_snapshot = await self._snapshot_browser_auth_cookies()
                     # 寫出 checkout relay 檔案，讓本機可以接力結帳
                     await self._write_checkout_relay(redirect_url)
-                    await self._sync_cookies_to_browser()
+                    await self._sync_cookies_to_browser(include_auth=True)
                     try:
                         await self.page.goto(redirect_url)
                     except Exception:
@@ -1395,7 +1482,7 @@ class TixcraftApiBot(TixcraftBot):
                 # 跳到 /order（票夾）= 直接成功（罕見）
                 if "/order" in redirect_url and "/ticket/" not in redirect_url:
                     logger.info("🎉 API 直接跳到票夾: %s", redirect_url)
-                    await self._sync_cookies_to_browser()
+                    await self._sync_cookies_to_browser(include_auth=True)
                     try:
                         await self.page.goto(redirect_url)
                     except Exception:
@@ -1542,7 +1629,7 @@ class TixcraftApiBot(TixcraftBot):
                     # 跳到 /order（票夾）= 成功
                     if "/order" in loc and "/ticket/" not in loc:
                         logger.info("🎉 API 訂單已成立！票夾: %s", loc)
-                        await self._sync_cookies_to_browser()
+                        await self._sync_cookies_to_browser(include_auth=True)
                         try:
                             await self.page.goto(loc)
                         except Exception:
@@ -1608,7 +1695,7 @@ class TixcraftApiBot(TixcraftBot):
             # 到了 /order（票夾）= 真正成功！
             if "/order" in next_url and "/ticket/" not in next_url:
                 logger.info("🎉 API 訂單已成立！票夾: %s", next_url)
-                await self._sync_cookies_to_browser()
+                await self._sync_cookies_to_browser(include_auth=True)
                 return True
 
             # 下一步（/ticket/order 或 /ticket/checkout）

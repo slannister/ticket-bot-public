@@ -173,6 +173,41 @@ async def test_sync_cookies_to_browser_skips_sensitive_auth_cookies():
 
 
 @pytest.mark.asyncio
+async def test_sync_cookies_to_browser_can_include_sensitive_auth_cookies_for_handoff():
+    class FakePage:
+        def __init__(self):
+            self.synced = []
+
+        async def set_cookies(self, cookies):
+            self.synced.extend(cookies)
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    bot._http = SimpleNamespace(
+        cookies={
+            "TIXUISID": "sid-from-api",
+            "BID": "bid-from-api",
+            "eps_sid": "eps-from-api",
+            "_csrf": "csrf-from-api",
+            "__cflb": "edge",
+        }
+    )
+
+    await bot._sync_cookies_to_browser(include_auth=True)
+
+    synced = {cookie["name"]: cookie["value"] for cookie in bot.page.synced}
+    assert synced["TIXUISID"] == "sid-from-api"
+    assert synced["BID"] == "bid-from-api"
+    assert synced["eps_sid"] == "eps-from-api"
+    assert synced["_csrf"] == "csrf-from-api"
+    assert synced["__cflb"] == "edge"
+
+
+@pytest.mark.asyncio
 async def test_snapshot_and_restore_browser_auth_cookies():
     class FakePage:
         def __init__(self):
@@ -200,6 +235,258 @@ async def test_snapshot_and_restore_browser_auth_cookies():
 
     assert snapshot == {"TIXUISID": "sid-1", "_csrf": "csrf-1"}
     assert {cookie["name"] for cookie in bot.page.synced} == {"TIXUISID", "_csrf"}
+
+
+@pytest.mark.asyncio
+async def test_fill_ticket_form_api_syncs_api_auth_cookies_before_order_handoff(monkeypatch):
+    class FakePage:
+        def __init__(self):
+            self.synced = []
+            self.ops = []
+            self.url = "https://tixcraft.com/ticket/ticket/demo"
+
+        async def get_all_cookies(self):
+            return [
+                {"name": "TIXUISID", "value": "sid-before"},
+                {"name": "BID", "value": "bid-before"},
+                {"name": "_csrf", "value": "csrf-before"},
+                {"name": "__cflb", "value": "edge-before"},
+            ]
+
+        async def set_cookies(self, cookies):
+            self.synced.extend(cookies)
+            self.ops.append(("set_cookies", list(cookies)))
+
+        async def goto(self, url):
+            self.url = url
+            self.ops.append(("goto", url))
+
+        async def sleep(self, _seconds):
+            return None
+
+        async def current_url(self):
+            return self.url
+
+        async def evaluate(self, expression):
+            if expression == "document.documentElement.outerHTML":
+                return "<html><body>order ready</body></html>"
+            return None
+
+    class FakeResp:
+        def __init__(self, *, text="", status_code=200, headers=None, url="https://tixcraft.com/ticket/ticket/demo"):
+            self.text = text
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.url = url
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="checkout"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    bot._http = SimpleNamespace(
+        cookies={
+            "TIXUISID": "sid-from-api",
+            "BID": "bid-from-api",
+            "eps_sid": "eps-from-api",
+            "_csrf": "csrf-from-api",
+            "__cflb": "edge-from-api",
+        }
+    )
+
+    ticket_html = """
+    <form>
+      <input type="hidden" name="_csrf" value="token-1" />
+      <select name="TicketForm[ticketPrice][0]">
+        <option value="0">0</option>
+        <option value="1">1</option>
+      </select>
+    </form>
+    """
+
+    async def fake_api_get(_url, referer="", follow_redirects=False):
+        return FakeResp(text=ticket_html, status_code=200, url="https://tixcraft.com/ticket/ticket/demo")
+
+    async def fake_api_post(_url, _data, referer=""):
+        return FakeResp(status_code=302, headers={"Location": "/ticket/order"})
+
+    async def fake_solve_captcha(_referer_url):
+        return "abcd"
+
+    async def fake_handle_order():
+        return None
+
+    async def fake_write_checkout_relay(_checkout_url):
+        return None
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(bot, "_api_post", fake_api_post)
+    monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
+    monkeypatch.setattr(bot, "_handle_order", fake_handle_order)
+    monkeypatch.setattr(bot, "_write_checkout_relay", fake_write_checkout_relay)
+
+    ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
+
+    assert ok is True
+    first_order_goto = next(
+        idx for idx, op in enumerate(bot.page.ops)
+        if op == ("goto", "https://tixcraft.com/ticket/order")
+    )
+    cookie_sets_before_order = [
+        op[1] for op in bot.page.ops[:first_order_goto]
+        if op[0] == "set_cookies"
+    ]
+    assert cookie_sets_before_order
+    synced_before_order = {
+        cookie["name"]: cookie["value"]
+        for cookies in cookie_sets_before_order
+        for cookie in cookies
+    }
+    assert synced_before_order["TIXUISID"] == "sid-from-api"
+    assert synced_before_order["BID"] == "bid-from-api"
+    assert synced_before_order["eps_sid"] == "eps-from-api"
+    assert synced_before_order["_csrf"] == "csrf-from-api"
+
+
+@pytest.mark.asyncio
+async def test_fill_ticket_form_api_uses_browser_session_when_api_ticket_page_is_logged_out(monkeypatch):
+    class FakePage:
+        async def current_url(self):
+            return "https://tixcraft.com/activity/game/26_demo"
+
+    class FakeResp:
+        def __init__(self, *, text="", status_code=200, headers=None, url="https://tixcraft.com/ticket/ticket/demo"):
+            self.text = text
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.url = url
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full"),
+        events=[EventConfig(name="Demo", platform="tixcraft", url="https://tixcraft.com/activity/game/26_demo")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    bot._http = SimpleNamespace(cookies={})
+
+    ticket_html = """
+    <nav><a href="/login">會員登入</a></nav>
+    <form>
+      <input type="hidden" name="_csrf" value="token-1" />
+      <select name="TicketForm[ticketPrice][0]">
+        <option value="0">0</option>
+        <option value="1">1</option>
+      </select>
+    </form>
+    """
+
+    called = {"browser_session": 0}
+
+    async def fake_api_get(_url, referer="", follow_redirects=False):
+        return FakeResp(text=ticket_html)
+
+    async def forbidden_solve_captcha(_referer_url):
+        raise AssertionError("captcha should use browser session, not logged-out API session")
+
+    async def forbidden_api_post(_url, _data, referer=""):
+        raise AssertionError("should not submit with logged-out API session")
+
+    async def fake_browser_session_submit(url):
+        called["browser_session"] += 1
+        assert url == "https://tixcraft.com/ticket/ticket/demo"
+        return True
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(bot, "_solve_captcha_api", forbidden_solve_captcha)
+    monkeypatch.setattr(bot, "_api_post", forbidden_api_post)
+    monkeypatch.setattr(bot, "_fill_ticket_form_with_browser_session", fake_browser_session_submit, raising=False)
+
+    ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
+
+    assert ok is True
+    assert called["browser_session"] == 1
+
+
+@pytest.mark.asyncio
+async def test_fill_ticket_form_with_browser_session_navigates_and_uses_base_browser_flow(monkeypatch):
+    class FakePage:
+        def __init__(self):
+            self.url = "https://tixcraft.com/activity/game/26_demo"
+            self.gotos = []
+
+        async def goto(self, url):
+            self.gotos.append(url)
+            self.url = url
+
+        async def sleep(self, _seconds):
+            return None
+
+        async def current_url(self):
+            return self.url
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full"),
+        events=[EventConfig(name="Demo", platform="tixcraft", url="https://tixcraft.com/activity/game/26_demo")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    called = {"base_fill": 0}
+
+    async def fake_is_login_required(_url: str = ""):
+        return False
+
+    async def fake_base_fill(self):
+        called["base_fill"] += 1
+        self.page.url = "https://tixcraft.com/ticket/order"
+
+    monkeypatch.setattr(bot, "_is_login_required", fake_is_login_required)
+    monkeypatch.setattr("ticket_bot.platforms.tixcraft.TixcraftBot._fill_ticket_form", fake_base_fill)
+
+    ok = await bot._fill_ticket_form_with_browser_session("https://tixcraft.com/ticket/ticket/demo")
+
+    assert ok is True
+    assert bot.page.gotos == ["https://tixcraft.com/ticket/ticket/demo"]
+    assert called["base_fill"] == 1
+
+
+@pytest.mark.asyncio
+async def test_fill_ticket_form_with_browser_session_relabels_ticket_page_return_as_submit_failure(monkeypatch):
+    class FakePage:
+        def __init__(self):
+            self.url = "https://tixcraft.com/activity/game/26_demo"
+
+        async def goto(self, url):
+            self.url = url
+
+        async def sleep(self, _seconds):
+            return None
+
+        async def current_url(self):
+            return self.url
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full"),
+        events=[EventConfig(name="Demo", platform="tixcraft", url="https://tixcraft.com/activity/game/26_demo")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    bot.last_error = "步驟3：API session 未登入，需要改用瀏覽器 session"
+
+    async def fake_is_login_required(_url: str = ""):
+        return False
+
+    async def fake_base_fill(self):
+        self.page.url = "https://tixcraft.com/ticket/ticket/demo"
+
+    monkeypatch.setattr(bot, "_is_login_required", fake_is_login_required)
+    monkeypatch.setattr("ticket_bot.platforms.tixcraft.TixcraftBot._fill_ticket_form", fake_base_fill)
+
+    ok = await bot._fill_ticket_form_with_browser_session("https://tixcraft.com/ticket/ticket/demo")
+
+    assert ok is False
+    assert "登入" not in bot.last_error
+    assert "驗證碼" in bot.last_error
 
 
 @pytest.mark.asyncio
@@ -451,6 +738,50 @@ async def test_fill_ticket_form_revalidates_login_on_api_login_error(monkeypatch
 
     assert called["gate"] == 1
     assert called["fallback"] == 0
+
+
+@pytest.mark.asyncio
+async def test_api_loop_revalidates_login_and_rebuilds_session_on_login_error(monkeypatch):
+    class FakePage:
+        async def sleep(self, _seconds):
+            raise AssertionError("should rebuild login before sleeping for a blind retry")
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full"),
+        events=[EventConfig(name="Demo", platform="tixcraft", url="https://tixcraft.com/ticket/ticket/demo")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+
+    called = {"gate": 0, "wait": 0, "init": 0}
+
+    async def fake_ensure_session():
+        return None
+
+    async def fake_fill_ticket_form_api(_ticket_url):
+        bot.last_error = "步驟3：cookie 過期，需要重新登入"
+        return False
+
+    async def fake_ensure_login_gate(timeout: float = 120.0):
+        called["gate"] += 1
+
+    async def fake_wait_for_browser_session_ready(timeout: float = 20.0):
+        called["wait"] += 1
+
+    async def fake_init_http():
+        called["init"] += 1
+        raise RuntimeError("stop-after-session-rebuild")
+
+    monkeypatch.setattr(bot, "_ensure_session", fake_ensure_session)
+    monkeypatch.setattr(bot, "_fill_ticket_form_api", fake_fill_ticket_form_api)
+    monkeypatch.setattr(bot, "ensure_login_gate", fake_ensure_login_gate)
+    monkeypatch.setattr(bot, "_wait_for_browser_session_ready", fake_wait_for_browser_session_ready)
+    monkeypatch.setattr(bot, "_init_http", fake_init_http)
+
+    with pytest.raises(RuntimeError, match="stop-after-session-rebuild"):
+        await bot._api_loop()
+
+    assert called == {"gate": 1, "wait": 1, "init": 1}
 
 
 @pytest.mark.asyncio

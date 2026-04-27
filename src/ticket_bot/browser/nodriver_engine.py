@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import random
+import re
 from typing import Any
 
 import nodriver as uc
@@ -23,6 +24,10 @@ _NODRIVER_EXTRA_INFO_METHODS = {
     "Network.requestWillBeSentExtraInfo",
     "Network.responseReceivedExtraInfo",
 }
+DESTRUCTIVE_CONFIRM_RE = re.compile(
+    r"(刪除|取消|整筆訂單|所有票券|delete|cancel|remove)",
+    re.IGNORECASE,
+)
 
 
 def _patch_nodriver_cdp_parse_noise() -> None:
@@ -155,7 +160,21 @@ class NodriverPage(PageWrapper):
             self._dialog_messages.append(msg)
             logger.info("自動關閉 JS 對話框 [%s]: %s", event.type_.value, msg[:80])
             try:
-                await self._page.send(cdp_page.handle_javascript_dialog(accept=True))
+                handle_dialog = getattr(
+                    cdp_page,
+                    "handle_java_script_dialog",
+                    getattr(cdp_page, "handle_javascript_dialog", None),
+                )
+                if not handle_dialog:
+                    logger.warning("nodriver CDP 缺少 handleJavaScriptDialog 指令，無法自動關閉對話框")
+                    return
+                dialog_type = str(getattr(event.type_, "value", event.type_)).lower()
+                accept = not (
+                    dialog_type == "confirm" and DESTRUCTIVE_CONFIRM_RE.search(msg)
+                )
+                if not accept:
+                    logger.warning("偵測到破壞性 confirm，已選擇取消: %s", msg[:80])
+                await self._page.send(handle_dialog(accept=accept))
             except Exception as e:
                 logger.debug("關閉對話框失敗: %s", e)
 

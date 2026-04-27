@@ -1,10 +1,11 @@
 import json
 import signal
+from types import SimpleNamespace
 
 import pytest
 
 from ticket_bot.browser import nodriver_engine as nodriver_engine_module
-from ticket_bot.browser.nodriver_engine import NodriverEngine
+from ticket_bot.browser.nodriver_engine import NodriverEngine, NodriverPage
 
 
 def test_patch_nodriver_cdp_parse_noise_swallows_extra_info_keyerror(monkeypatch):
@@ -32,6 +33,62 @@ def test_patch_nodriver_cdp_parse_noise_swallows_extra_info_keyerror(monkeypatch
         cdp_util.parse_json_event({"method": "Page.loadEventFired", "params": {}})
 
     assert calls == ["Network.requestWillBeSentExtraInfo", "Page.loadEventFired"]
+
+
+@pytest.mark.asyncio
+async def test_nodriver_page_accepts_javascript_dialogs():
+    class FakePage:
+        def __init__(self):
+            self.handlers = {}
+            self.sent = []
+
+        def add_handler(self, event_type, handler):
+            self.handlers[event_type] = handler
+
+        async def send(self, command):
+            self.sent.append(next(command))
+            return None
+
+    fake_page = FakePage()
+    page = NodriverPage(fake_page)
+    handler = next(iter(fake_page.handlers.values()))
+
+    await handler(SimpleNamespace(message="驗證碼不正確", type_=SimpleNamespace(value="alert")))
+
+    assert page._dialog_messages == ["驗證碼不正確"]
+    assert fake_page.sent == [
+        {"method": "Page.handleJavaScriptDialog", "params": {"accept": True}}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_nodriver_page_dismisses_destructive_confirm_dialogs():
+    class FakePage:
+        def __init__(self):
+            self.handlers = {}
+            self.sent = []
+
+        def add_handler(self, event_type, handler):
+            self.handlers[event_type] = handler
+
+        async def send(self, command):
+            self.sent.append(next(command))
+            return None
+
+    fake_page = FakePage()
+    NodriverPage(fake_page)
+    handler = next(iter(fake_page.handlers.values()))
+
+    await handler(
+        SimpleNamespace(
+            message="此動作將會刪除此筆訂單中所有票券\n\n確定要取消整筆訂單嗎？",
+            type_=SimpleNamespace(value="confirm"),
+        )
+    )
+
+    assert fake_page.sent == [
+        {"method": "Page.handleJavaScriptDialog", "params": {"accept": False}}
+    ]
 
 
 @pytest.mark.asyncio
