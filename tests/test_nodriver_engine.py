@@ -92,6 +92,118 @@ async def test_nodriver_page_dismisses_destructive_confirm_dialogs():
 
 
 @pytest.mark.asyncio
+async def test_nodriver_get_all_cookies_uses_cdp_and_includes_httponly():
+    class FakePage:
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, command):
+            self.sent.append(next(command))
+            return {
+                "cookies": [
+                    {
+                        "name": "TIXUISID",
+                        "value": "sid",
+                        "domain": "tixcraft.com",
+                        "path": "/",
+                        "httpOnly": True,
+                        "secure": True,
+                    },
+                    {
+                        "name": "eps_sid",
+                        "value": "eps",
+                        "domain": ".tixcraft.com",
+                        "path": "/",
+                        "httpOnly": True,
+                        "secure": True,
+                    },
+                    {
+                        "name": "SID",
+                        "value": "google",
+                        "domain": ".google.com",
+                        "path": "/",
+                        "httpOnly": True,
+                        "secure": True,
+                    },
+                ]
+            }
+
+        async def evaluate(self, expression, return_by_value=True):
+            if "location.hostname" in expression:
+                return '"tixcraft.com"'
+            if "location.protocol" in expression:
+                return "true"
+            return "[]"
+
+        def add_handler(self, _event_type, _handler):
+            return None
+
+    page = NodriverPage(FakePage())
+
+    cookies = await page.get_all_cookies()
+
+    assert page._page.sent == [{"method": "Network.getAllCookies", "params": {}}]
+    assert {cookie["name"]: cookie for cookie in cookies} == {
+        "TIXUISID": {
+            "name": "TIXUISID",
+            "value": "sid",
+            "domain": "tixcraft.com",
+            "path": "/",
+            "httpOnly": True,
+            "secure": True,
+        },
+        "eps_sid": {
+            "name": "eps_sid",
+            "value": "eps",
+            "domain": ".tixcraft.com",
+            "path": "/",
+            "httpOnly": True,
+            "secure": True,
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_nodriver_get_all_cookies_falls_back_to_document_cookie_when_cdp_fails():
+    class FakePage:
+        def __init__(self):
+            self.send_calls = 0
+
+        async def send(self, command):
+            self.send_calls += 1
+            next(command)
+            raise RuntimeError("cdp cookie read failed")
+
+        async def evaluate(self, expression, return_by_value=True):
+            if "document.cookie" in expression:
+                return '[{"name":"_ga","value":"GA1"}]'
+            if "location.hostname" in expression:
+                return '"tixcraft.com"'
+            if "location.protocol" in expression:
+                return "true"
+            return "null"
+
+        def add_handler(self, _event_type, _handler):
+            return None
+
+    page = NodriverPage(FakePage())
+
+    cookies = await page.get_all_cookies()
+
+    assert page._page.send_calls == 1
+    assert cookies == [
+        {
+            "name": "_ga",
+            "value": "GA1",
+            "domain": "tixcraft.com",
+            "path": "/",
+            "httpOnly": False,
+            "secure": True,
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_nodriver_launch_retries_on_connect_refused(monkeypatch, tmp_path):
     engine = NodriverEngine()
     calls = {"count": 0}

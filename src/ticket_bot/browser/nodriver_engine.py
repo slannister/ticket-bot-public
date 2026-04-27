@@ -30,6 +30,51 @@ DESTRUCTIVE_CONFIRM_RE = re.compile(
 )
 
 
+def _raw_cdp_command(method: str, params: dict[str, Any] | None = None):
+    result = yield {"method": method, "params": params or {}}
+    return result
+
+
+def _cookie_matches_host(cookie_domain: str, host: str) -> bool:
+    if not cookie_domain or not host:
+        return True
+    domain = cookie_domain.lower().lstrip(".")
+    hostname = host.lower().lstrip(".")
+    return (
+        hostname == domain
+        or hostname.endswith(f".{domain}")
+        or domain.endswith(f".{hostname}")
+    )
+
+
+def _coerce_cdp_cookie(cookie: Any) -> dict | None:
+    if isinstance(cookie, dict):
+        name = cookie.get("name")
+        value = cookie.get("value")
+        domain = cookie.get("domain", "")
+        path = cookie.get("path", "/")
+        http_only = bool(cookie.get("httpOnly", cookie.get("http_only", False)))
+        secure = bool(cookie.get("secure", False))
+    else:
+        name = getattr(cookie, "name", "")
+        value = getattr(cookie, "value", "")
+        domain = getattr(cookie, "domain", "")
+        path = getattr(cookie, "path", "/")
+        http_only = bool(getattr(cookie, "http_only", getattr(cookie, "httpOnly", False)))
+        secure = bool(getattr(cookie, "secure", False))
+
+    if not name or value is None:
+        return None
+    return {
+        "name": str(name),
+        "value": str(value),
+        "domain": str(domain),
+        "path": str(path or "/"),
+        "httpOnly": http_only,
+        "secure": secure,
+    }
+
+
 def _patch_nodriver_cdp_parse_noise() -> None:
     """Silence known nodriver CDP schema mismatch noise on Chromium newer fields.
 
@@ -239,9 +284,27 @@ class NodriverPage(PageWrapper):
         return str(result)
 
     async def get_all_cookies(self) -> list[dict]:
-        # NOTE: nodriver 的 CDP Cookie 反序列化對新版 Chromium 不相容（sameParty 等欄位導致卡住），
-        # 只能用 document.cookie（不含 HttpOnly）。
-        # HttpOnly cookies (TIXUISID 等) 無法透過此方法取得。
+        host = await self.evaluate("location.hostname") or "tixcraft.com"
+        try:
+            result = await self._page.send(_raw_cdp_command("Network.getAllCookies"))
+            raw_cookies = result.get("cookies", []) if isinstance(result, dict) else result
+            cookies = []
+            for raw_cookie in raw_cookies or []:
+                cookie = _coerce_cdp_cookie(raw_cookie)
+                if cookie and _cookie_matches_host(cookie.get("domain", ""), str(host)):
+                    cookies.append(cookie)
+            if cookies:
+                http_only_count = sum(1 for cookie in cookies if cookie.get("httpOnly"))
+                logger.info(
+                    "CDP cookie 讀取完成 (%d 個，HttpOnly %d 個)",
+                    len(cookies),
+                    http_only_count,
+                )
+                return cookies
+        except Exception as e:
+            logger.debug("CDP cookie 讀取失敗，改用 document.cookie fallback: %s", e)
+
+        # fallback: document.cookie 不含 HttpOnly，但至少保留非 HttpOnly cookies。
         pairs = await self.evaluate("""
             (() => {
                 const raw = document.cookie || '';
@@ -256,7 +319,6 @@ class NodriverPage(PageWrapper):
                 }).filter(Boolean);
             })()
         """)
-        host = await self.evaluate("location.hostname") or "tixcraft.com"
         is_https = bool(await self.evaluate("location.protocol === 'https:'"))
         if not isinstance(pairs, list):
             return []

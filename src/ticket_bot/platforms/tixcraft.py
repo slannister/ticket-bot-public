@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html as html_lib
 import logging
 import re
 import socket
@@ -503,23 +504,31 @@ URL: {url}
                         _skip_re = _re.compile(r'身心障礙|身障|輪椅|wheelchair|殘障', _re.IGNORECASE)
                         # 輔助：從 HTML 提取 area ID 附近的純文字和售完狀態
                         def _area_context(aid_key):
-                            # 抓 <li> 或 <a> 包含此 ID 的整段內容（最多 500 字元）
-                            li_pat = f'<li[^>]*id="{aid_key}"[^>]*>(.{{0,500}}?)</li>'
-                            li_m = _re.search(li_pat, html, _re.DOTALL | _re.IGNORECASE)
-                            if not li_m:
-                                # fallback: 從 id 後取 500 字元
-                                a_pat = f'id="{aid_key}"'
-                                a_m = _re.search(a_pat, html)
-                                if not a_m:
-                                    return '', '', False
-                                chunk = html[a_m.start():a_m.start() + 500]
+                            # ID 通常在 <a> 上，不在 <li> 上；只取該 <a> 所在的最近 <li>，
+                            # 避免把後續區域（例如特D）併進前一區（例如特B）的文字。
+                            id_m = _re.search(
+                                rf'\bid=["\']{_re.escape(aid_key)}["\']',
+                                html,
+                                _re.IGNORECASE,
+                            )
+                            if not id_m:
+                                return '', '', False
+
+                            li_start = html.rfind('<li', 0, id_m.start())
+                            li_end = html.find('</li>', id_m.end())
+                            if li_start >= 0 and li_end >= 0:
+                                chunk = html[li_start:li_end + len('</li>')]
                             else:
-                                chunk = li_m.group(0)
+                                a_start = html.rfind('<a', 0, id_m.start())
+                                a_end = html.find('</a>', id_m.end())
+                                if a_start < 0 or a_end < 0:
+                                    return '', '', False
+                                chunk = html[a_start:a_end + len('</a>')]
                             # 去 HTML tag 得純文字
-                            plain = _re.sub(r'<[^>]+>', ' ', chunk)
+                            plain = html_lib.unescape(_re.sub(r'\s+', ' ', _re.sub(r'<[^>]+>', ' ', chunk))).strip()
                             is_sold = bool(_sold_out_re.search(plain))
                             # 找群組標題：往前搜尋最近的 group_name 或 area header
-                            aid_pos = html.find(f'id="{aid_key}"')
+                            aid_pos = id_m.start()
                             group_name = ''
                             if aid_pos > 0:
                                 before = html[max(0, aid_pos - 1500):aid_pos]
@@ -535,12 +544,15 @@ URL: {url}
                         if area_kw:
                             for aid, ticket_path in url_map.items():
                                 plain, group_name, is_sold = _area_context(aid)
-                                if area_kw not in plain and area_kw not in group_name:
+                                if not (
+                                    matches_any_keyword(plain, area_kw)
+                                    or matches_any_keyword(group_name, area_kw)
+                                ):
                                     continue
                                 if is_sold:
                                     logger.info("HTTP 跳過已售完區: %s", aid)
                                     continue
-                                logger.info("HTTP areaUrlList 匹配: %s → %s", aid, ticket_path)
+                                logger.info("HTTP areaUrlList 匹配: %s (%s) → %s", aid, plain[:40], ticket_path)
                                 return ticket_path if ticket_path.startswith("http") else f"https://tixcraft.com{ticket_path}"
                             # 有關鍵字但 HTTP 沒匹配到 → 回傳 None 讓瀏覽器路徑處理
                             logger.info("HTTP 關鍵字 '%s' 無匹配，交由瀏覽器選區", area_kw)
