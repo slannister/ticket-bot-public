@@ -350,6 +350,162 @@ async def test_fill_ticket_form_api_syncs_api_auth_cookies_before_order_handoff(
 
 
 @pytest.mark.asyncio
+async def test_fill_ticket_form_api_treats_ticket_finish_as_success(monkeypatch):
+    class FakePage:
+        def __init__(self):
+            self.synced = []
+            self.url = "https://tixcraft.com/ticket/ticket/demo"
+
+        async def get_all_cookies(self):
+            return [{"name": "TIXUISID", "value": "sid-before"}]
+
+        async def set_cookies(self, cookies):
+            self.synced.extend(cookies)
+
+        async def goto(self, url):
+            self.url = url
+
+        async def sleep(self, _seconds):
+            return None
+
+        async def current_url(self):
+            return self.url
+
+        async def evaluate(self, expression):
+            if expression == "document.documentElement.outerHTML":
+                return "<html><body>finish ready</body></html>"
+            return None
+
+    class FakeResp:
+        def __init__(self, *, text="", status_code=200, headers=None, url="https://tixcraft.com/ticket/ticket/demo"):
+            self.text = text
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.url = url
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    bot._http = SimpleNamespace(cookies={"TIXUISID": "sid-from-api"})
+
+    ticket_html = """
+    <form>
+      <input type="hidden" name="_csrf" value="token-1" />
+      <select name="TicketForm[ticketPrice][0]">
+        <option value="0">0</option>
+        <option value="1">1</option>
+      </select>
+    </form>
+    """
+
+    async def fake_api_get(_url, referer="", follow_redirects=False):
+        return FakeResp(text=ticket_html, status_code=200, url="https://tixcraft.com/ticket/ticket/demo")
+
+    async def fake_api_post(_url, _data, referer=""):
+        return FakeResp(status_code=302, headers={"Location": "/ticket/order"})
+
+    async def fake_solve_captcha(_referer_url):
+        return "abcd"
+
+    async def fake_handle_order():
+        bot.page.url = "https://tixcraft.com/ticket/finish"
+
+    async def fake_write_checkout_relay(_checkout_url):
+        return None
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(bot, "_api_post", fake_api_post)
+    monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
+    monkeypatch.setattr(bot, "_handle_order", fake_handle_order)
+    monkeypatch.setattr(bot, "_write_checkout_relay", fake_write_checkout_relay)
+
+    ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
+
+    assert ok is True
+
+
+@pytest.mark.asyncio
+async def test_fill_ticket_form_api_treats_external_payment_gateway_as_success(monkeypatch):
+    class FakePage:
+        def __init__(self):
+            self.url = "https://tixcraft.com/ticket/ticket/demo"
+
+        async def get_all_cookies(self):
+            return [{"name": "TIXUISID", "value": "sid-before"}]
+
+        async def set_cookies(self, _cookies):
+            return None
+
+        async def goto(self, url):
+            self.url = url
+
+        async def sleep(self, _seconds):
+            return None
+
+        async def current_url(self):
+            return self.url
+
+        async def evaluate(self, expression):
+            if expression == "document.documentElement.outerHTML":
+                return "<html><body>external payment gateway</body></html>"
+            return None
+
+    class FakeResp:
+        def __init__(self, *, text="", status_code=200, headers=None, url="https://tixcraft.com/ticket/ticket/demo"):
+            self.text = text
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.url = url
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    bot._http = SimpleNamespace(cookies={"TIXUISID": "sid-from-api"})
+
+    ticket_html = """
+    <form>
+      <input type="hidden" name="_csrf" value="token-1" />
+      <select name="TicketForm[ticketPrice][0]">
+        <option value="0">0</option>
+        <option value="1">1</option>
+      </select>
+    </form>
+    """
+
+    async def fake_api_get(_url, referer="", follow_redirects=False):
+        return FakeResp(text=ticket_html, status_code=200, url="https://tixcraft.com/ticket/ticket/demo")
+
+    async def fake_api_post(_url, _data, referer=""):
+        return FakeResp(status_code=302, headers={"Location": "/ticket/order"})
+
+    async def fake_solve_captcha(_referer_url):
+        return "abcd"
+
+    async def fake_handle_order():
+        bot.page.url = "https://epos-web.icathaybk.com.tw/EPOSPayment/#/paymentProcessing/orderpayment"
+
+    async def fake_write_checkout_relay(_checkout_url):
+        return None
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(bot, "_api_post", fake_api_post)
+    monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
+    monkeypatch.setattr(bot, "_handle_order", fake_handle_order)
+    monkeypatch.setattr(bot, "_write_checkout_relay", fake_write_checkout_relay)
+
+    ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
+
+    assert ok is True
+    assert bot.last_error == ""
+
+
+@pytest.mark.asyncio
 async def test_fill_ticket_form_api_uses_browser_session_when_api_ticket_page_is_logged_out(monkeypatch):
     class FakePage:
         async def current_url(self):
@@ -1448,6 +1604,41 @@ async def test_select_area_api_falls_back_to_other_available_area_when_keyword_a
 
     assert selected == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/1"
     assert bot.last_error == ""
+
+
+@pytest.mark.asyncio
+async def test_select_area_api_can_select_standing_area_keyword(monkeypatch):
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver"),
+        events=[
+            EventConfig(
+                name="CP",
+                platform="tixcraft",
+                url="https://tixcraft.com/activity/game/26_cp",
+                area_keyword="特C站區",
+            )
+        ],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+
+    async def fake_api_get(url, follow_redirects=True):
+        return SimpleNamespace(text="<html></html>")
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(
+        "ticket_bot.platforms.tixcraft_api.parse_area_list",
+        lambda _html: {
+            "available": [
+                {"text": "特C站區 4380 熱賣中", "href": "/ticket/ticket/26_cp/22358/3/95"},
+            ],
+            "sold_out": [],
+            "total": 1,
+        },
+    )
+
+    selected = await bot._select_area_api("https://tixcraft.com/ticket/area/26_cp/22358")
+
+    assert selected == "https://tixcraft.com/ticket/ticket/26_cp/22358/3/95"
 
 
 @pytest.mark.asyncio

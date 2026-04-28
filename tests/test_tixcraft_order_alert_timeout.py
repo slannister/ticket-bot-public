@@ -86,3 +86,13 @@ def test_classify_order_message_detects_captcha_error(monkeypatch):
     kind = bot._classify_order_message("您所輸入的驗證碼不正確，請重新輸入")
 
     assert kind == "error"
+
+
+def test_summarize_order_page_text_reports_sit_tight_without_nav_dump(monkeypatch):
+    bot = _make_bot(monkeypatch)
+
+    summary = bot._summarize_order_page_text(
+        "TW 中文 國家 Taiwan United States 會員帳戶 請稍候，並避免進行任何操作..."
+    )
+
+    assert summary == "Sit tight / 請稍候"

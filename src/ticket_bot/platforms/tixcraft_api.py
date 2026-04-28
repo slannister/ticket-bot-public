@@ -1181,7 +1181,7 @@ class TixcraftApiBot(TixcraftBot):
         area_info = parse_area_list(html)
         sold_out = area_info["sold_out"]
         import re as _re
-        _skip_re = _re.compile(r'身心障礙|身障|輪椅|wheelchair|殘障|站區|搖滾站', _re.IGNORECASE)
+        _skip_re = _re.compile(r'身心障礙|身障|輪椅|wheelchair|殘障', _re.IGNORECASE)
         available = [a for a in area_info["available"] if not _skip_re.search(a["text"])]
 
         if not available:
@@ -1459,19 +1459,18 @@ class TixcraftApiBot(TixcraftBot):
                         await self._restore_browser_auth_cookies(auth_snapshot)
                         logger.warning("Sit tight 後跳到票夾（非結帳頁）: %s，訂單未完成付款", final_url)
                         return False
-                    # 跳到登入頁或外部頁面 → session 過期，不算成功
+                    # 跳到登入頁 → session 過期，不算成功
                     if "/login" in final_url:
                         await self._restore_browser_auth_cookies(auth_snapshot)
                         self.last_error = f"步驟4 Sit tight：被導到登入頁 ({final_url})"
                         logger.warning("API: %s", self.last_error)
                         return False
+                    # 外部頁面通常是銀行/金流頁，表示付款流程已接手；此時不能回頭重試買第二筆。
                     if "tixcraft.com" not in final_url:
-                        await self._restore_browser_auth_cookies(auth_snapshot)
-                        self.last_error = f"步驟4 Sit tight：跳到外部頁面 ({final_url})"
-                        logger.warning("API: %s", self.last_error)
-                        return False
+                        logger.info("🎉 搶票流程完成，已進入外部付款頁: %s", final_url[:120])
+                        return True
                     # 確認是付款相關頁面才算成功
-                    success_patterns = ["/ticket/order", "/ticket/checkout", "/ticket/payment"]
+                    success_patterns = ["/ticket/order", "/ticket/checkout", "/ticket/payment", "/ticket/finish"]
                     if any(p in final_url for p in success_patterns):
                         logger.info("🎉 搶票流程完成 (URL: %s)，請完成付款！", final_url)
                         return True

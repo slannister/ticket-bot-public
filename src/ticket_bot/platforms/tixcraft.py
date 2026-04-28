@@ -1045,6 +1045,18 @@ URL: {url}
             return "error"
         return "unknown"
 
+    @staticmethod
+    def _summarize_order_page_text(text: str) -> str:
+        """將 order 頁全文壓成單行狀態，避免一般 log 被導覽列文字洗版。"""
+        page_text = str(text or "")
+        if not page_text.strip():
+            return "空白頁或尚未載入"
+        if re.search(r"請稍候|sit tight|securing your|處理中", page_text, re.IGNORECASE):
+            return "Sit tight / 請稍候"
+        if re.search(r"信用卡|ATM|付款|取票|ibon|checkout", page_text, re.IGNORECASE):
+            return "結帳表單候選內容已出現"
+        return "已載入，等待表單狀態判斷"
+
     async def _read_order_alerts(self, timeout: float = 1.0) -> list[str]:
         """安全讀取 order 頁 alert 訊息，避免 evaluate 在 dialog 場景卡住。"""
         if not self.page:
@@ -1083,7 +1095,8 @@ URL: {url}
 
         # dump 所有文字內容看有沒有表單相關文字
         page_text = await self.page.evaluate("document.body?.innerText?.substring(0, 3000) || ''")
-        logger.info("Order 頁文字內容: %s", page_text[:500] if page_text else "EMPTY")
+        logger.info("Order 頁狀態: %s", self._summarize_order_page_text(page_text))
+        logger.debug("Order 頁文字內容: %s", page_text[:500] if page_text else "EMPTY")
 
         # 等待付款選項或 Checkout 按鈕出現（不只是任意 form 元素）
         # 攔截 alert/confirm 訊息（tixcraft 可能用 alert 顯示錯誤後跳轉）
