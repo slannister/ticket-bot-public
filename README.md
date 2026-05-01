@@ -9,7 +9,7 @@ tixcraft 自動搶票機器人。支援 Telegram / Discord 遠端指令控制，
 - **三種搶票模式**
   - `off` — 全流程由瀏覽器操作（穩定，適合本機）
   - `checkout` — 瀏覽器跑前段（場次/區域），ticket submit 用 API（較快）
-  - `full` — 瀏覽器做登入與 session，場次/區域/submit 走 API（最快，適合雲端）
+  - `full` — 瀏覽器做登入與 session，場次/區域/submit 走 API；送單成功後停在訂單頁，付款需手動完成（最快，適合雲端）
   - `checkout` / `full` 仍會啟動瀏覽器；若 `headless: false` 會看到視窗，設 `headless: true` 可隱藏視窗
 - **釋票監測** — 持續刷新區域頁，偵測到票自動搶，中斷自動重啟
 - **NTP 精準倒數** — 同步網路時間，開賣瞬間啟動（毫秒級精度）
@@ -231,7 +231,7 @@ ticket-bot prepare [--dir PATH]          # 轉換訓練資料格式
 |------|----------|-------------|------|
 | `off` | 全流程 | 無 | 基準 |
 | `checkout` | 到結帳頁 | 結帳 POST | ~2x |
-| `full` | 僅登入 | 場次+驗證+區域+結帳 | ~3-5x |
+| `full` | 僅登入 | 場次+驗證+區域+送單（停在 order） | ~3-5x |
 
 ```
 Full API 模式：
@@ -239,7 +239,7 @@ Full API 模式：
   ├── GET  /activity/game/     → parse_game_list()
   ├── POST /ticket/check-code  → 驗證碼/presale 提交
   ├── GET  /ticket/area/       → parse_area_list()
-  └── POST /ticket/ticket/     → 結帳送單
+  └── POST /ticket/ticket/     → 建立待付款訂單（不自動送出付款）
 ```
 
 ## 雲端部署（GCP）

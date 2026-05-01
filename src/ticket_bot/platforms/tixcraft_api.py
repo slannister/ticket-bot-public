@@ -67,7 +67,7 @@ class TixcraftApiBot(TixcraftBot):
 
     api_mode:
       - "checkout": 只有最後結帳用 API（原有行為）
-      - "full": 全流程 API（場次→驗證→區域→結帳）
+      - "full": 全流程 API（場次→驗證→區域→送單）；送單成功後停在訂單頁，付款改由使用者手動完成
     """
 
     def __init__(self, *args,
@@ -1011,11 +1011,11 @@ class TixcraftApiBot(TixcraftBot):
                 if not ticket_url:
                     continue
 
-            # ── Step 4: 結帳 (全 API 直送) ──
-            logger.info("進入結帳流程：%s", ticket_url)
+            # ── Step 4: 送單（full 模式只建立待付款訂單，不自動付款） ──
+            logger.info("進入送單流程：%s", ticket_url)
             success = await self._fill_ticket_form_api(ticket_url)
             if success:
-                logger.info("🎉 搶票成功！請盡速完成付款")
+                logger.info("🎉 搶票成功！full 模式不會自動結帳，請在 10 分鐘內手動完成付款。")
                 return True
 
             if self._is_order_blocked_error():
@@ -1345,28 +1345,57 @@ class TixcraftApiBot(TixcraftBot):
         import re as _re
         count = str(self.event.ticket_count)
         ticket_set = False
-        # 檢查 HTML 中的 select options 是否有目標票數
+        # 同一區可能有多個票種 select；前面的票種可能「選購一空」，後面的票種仍可買。
+        ticket_selects = []
         if form_info["select_name"]:
-            sel_name = _re.escape(form_info["select_name"])
-            sel_match = _re.search(f'name=["\']?{sel_name}["\']?[^>]*>(.*?)</select>', html, _re.DOTALL)
-            if sel_match:
-                options = _re.findall(r'value=["\'](\d+)["\']', sel_match.group(1))
-                if count in options:
-                    form_data[form_info["select_name"]] = count
-                    ticket_set = True
-                elif options and max(int(o) for o in options) > 0:
-                    # 沒有剛好的數量但有其他非零選項，用最大的
-                    best = str(max(int(o) for o in options))
-                    form_data[form_info["select_name"]] = best
-                    logger.warning("API: 目標票數 %s 不可用，改用 %s", count, best)
-                    ticket_set = True
-                else:
-                    self.last_error = f"步驟3 票頁：此座位已無票可選 (可選數量: {options})"
-                    logger.warning("API: %s", self.last_error)
-                    return False
+            ticket_selects.append((form_info["select_name"], ""))
+        for sel in _re.finditer(r'<select\b([^>]*)>(.*?)</select>', html, _re.DOTALL | _re.IGNORECASE):
+            attrs = sel.group(1)
+            name_match = _re.search(r'name=["\']([^"\']+)["\']', attrs, _re.IGNORECASE)
+            if not name_match:
+                continue
+            name = name_match.group(1)
+            if "TicketForm[ticketPrice]" not in name and name != form_info["select_name"]:
+                continue
+            if any(existing_name == name for existing_name, _ in ticket_selects):
+                ticket_selects = [
+                    (existing_name, sel.group(2) if existing_name == name else existing_html)
+                    for existing_name, existing_html in ticket_selects
+                ]
             else:
-                form_data[form_info["select_name"]] = count
+                ticket_selects.append((name, sel.group(2)))
+
+        seen_options = []
+        for select_name, select_html in ticket_selects:
+            if not select_html:
+                sel_name = _re.escape(select_name)
+                sel_match = _re.search(f'name=["\']?{sel_name}["\']?[^>]*>(.*?)</select>', html, _re.DOTALL)
+                select_html = sel_match.group(1) if sel_match else ""
+
+            options = []
+            for opt in _re.finditer(r'<option\b([^>]*)>', select_html, _re.IGNORECASE):
+                attrs = opt.group(1)
+                if _re.search(r'\bdisabled\b', attrs, _re.IGNORECASE):
+                    continue
+                value_match = _re.search(r'value=["\'](\d+)["\']', attrs)
+                if value_match:
+                    options.append(value_match.group(1))
+            seen_options.extend(options)
+            if count in options:
+                form_data[select_name] = count
                 ticket_set = True
+                break
+            if options and max(int(o) for o in options) > 0:
+                best = str(max(int(o) for o in options))
+                form_data[select_name] = best
+                logger.warning("API: 目標票數 %s 不可用，改用 %s", count, best)
+                ticket_set = True
+                break
+
+        if ticket_selects and not ticket_set:
+            self.last_error = f"步驟3 票頁：此座位已無票可選 (可選數量: {seen_options})"
+            logger.warning("API: %s", self.last_error)
+            return False
         if not ticket_set:
             for key in form_data.keys():
                 if "ticketCount" in key or "ticketPrice" in key:
@@ -1417,12 +1446,9 @@ class TixcraftApiBot(TixcraftBot):
                     logger.warning("API: %s", self.last_error)
                     return False
 
-                # 跳到結帳頁 → 切回瀏覽器處理（Sit tight 用 JS 動態更新，API GET 拿不到付款表單）
+                # 跳到結帳頁
                 if "/ticket/order" in redirect_url or "/ticket/checkout" in redirect_url:
-                    logger.info("API 送單成功！切回瀏覽器處理 Sit tight + 付款...")
                     auth_snapshot = await self._snapshot_browser_auth_cookies()
-                    # 寫出 checkout relay 檔案，讓本機可以接力結帳
-                    await self._write_checkout_relay(redirect_url)
                     await self._sync_cookies_to_browser(include_auth=True)
                     try:
                         await self.page.goto(redirect_url)
@@ -1434,6 +1460,44 @@ class TixcraftApiBot(TixcraftBot):
                     ):
                         await self._restore_browser_auth_cookies(auth_snapshot)
                         return False
+                    if self.config.browser.api_mode == "full":
+                        # full 模式只送單到訂單頁，不自動進付款流程，避免誤關視窗造成付款狀態遺失。
+                        try:
+                            final_url = await self._current_url()
+                        except Exception:
+                            final_url = redirect_url
+
+                        if "/login" in final_url:
+                            await self._restore_browser_auth_cookies(auth_snapshot)
+                            self.last_error = f"步驟4 送單後：被導到登入頁 ({final_url})"
+                            logger.warning("API: %s", self.last_error)
+                            return False
+
+                        fail_back = ["/ticket/area/", "/ticket/ticket/", "/activity/game/"]
+                        if any(p in final_url for p in fail_back) or final_url.rstrip("/").endswith("tixcraft.com"):
+                            await self._restore_browser_auth_cookies(auth_snapshot)
+                            self.last_error = f"步驟4 送單後：被踢回非訂單頁 ({final_url})"
+                            logger.warning("API: %s", self.last_error)
+                            return False
+
+                        success_patterns = ["/ticket/order", "/ticket/checkout"]
+                        if any(p in final_url for p in success_patterns):
+                            logger.info("🎉 訂單已建立 (URL: %s)", final_url)
+                            logger.info("full 模式不會自動送出結帳；請在 10 分鐘內到會員頁手動點選結帳。")
+                            logger.info("若為 headless 模式，請用同帳號開啟 https://tixcraft.com/order 完成付款。")
+                            return True
+
+                        if final_url.rstrip("/").endswith("/order") and "/ticket/" not in final_url:
+                            logger.info("🎉 訂單已建立，已進入會員票夾: %s", final_url)
+                            logger.info("full 模式不會自動送出結帳；請在 10 分鐘內手動完成付款。")
+                            return True
+
+                        logger.warning("送單後停在未知頁面: %s，不確定是否成功", final_url)
+                        return False
+
+                    logger.info("API 送單成功！切回瀏覽器處理 Sit tight + 付款...")
+                    # checkout 模式：寫出 relay 檔，供本機接力結帳。
+                    await self._write_checkout_relay(redirect_url)
                     # 用瀏覽器版的 _handle_order（繼承自 TixcraftBot）
                     await self._handle_order()
                     await self.page.sleep(2.0)
@@ -1935,7 +1999,8 @@ class TixcraftApiBot(TixcraftBot):
                         self.last_success_info = (
                             f"場次: {current_target['text'][:60]}\n"
                             f"區域: {self._selected_area_text}\n"
-                            f"張數: {self.event.ticket_count}"
+                            f"張數: {self.event.ticket_count}\n"
+                            "提醒: full 模式不會自動結帳，請在 10 分鐘內到會員頁手動完成付款"
                         )
                         logger.info("🎉 API watch: 釋票搶票成功！\n%s", self.last_success_info)
                         return True

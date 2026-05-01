@@ -32,7 +32,7 @@ class BrowserConfig:
     pre_warm: bool = True
     lang: str = "zh-TW"
     executable_path: str = "/usr/bin/chromium"
-    api_mode: str = "off"  # "off" | "checkout" | "full"
+    api_mode: str = "off"  # "off" | "checkout" | "full"(送單後停在訂單頁，手動付款)
     turbo_mode: bool = True  # 極速模式：JS 填充與送出，不模擬人類打字行為
 
 

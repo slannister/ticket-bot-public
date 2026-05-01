@@ -86,6 +86,13 @@ async def _run_single_session(cfg, ev, session, dry_run: bool, use_api: bool = F
             if hasattr(bot, "pre_warm"):
                 await bot.pre_warm()
             if hasattr(bot, "ensure_login_gate"):
+                if cfg.browser.headless and hasattr(bot, "_is_login_required") and await bot._is_login_required():
+                    from ticket_bot.platforms.tixcraft import LoginRequiredError
+
+                    raise LoginRequiredError(
+                        "headless 模式偵測到未登入；請先執行 ticket-bot login，"
+                        "或暫時將 headless 設為 false 完成登入後再重試"
+                    )
                 await bot.ensure_login_gate()
             elif hasattr(bot, "open_registration_page"):
                 await bot.open_registration_page()
@@ -104,13 +111,17 @@ async def _run_single_session(cfg, ev, session, dry_run: bool, use_api: bool = F
             return success
     except Exception as exc:
         from ticket_bot.platforms.tixcraft import LoginRequiredError
-        from ticket_bot.platforms.tixcraft_api import PerimeterXBlockedError
+        from ticket_bot.platforms.tixcraft_api import LoginExpiredError, PerimeterXBlockedError
 
         if isinstance(exc, PerimeterXBlockedError):
             _print_blocked_hint(label, str(exc))
             return False
+        if isinstance(exc, LoginExpiredError):
+            click.echo(f"[{label}] {exc}")
+            logger.warning("[%s] run 因 API 登入過期而中止: %s", label, exc)
+            return False
         if isinstance(exc, LoginRequiredError):
-            click.echo(f"[{label}] 登入未完成，run 已中止；請完成登入後重試")
+            click.echo(f"[{label}] {exc}")
             logger.warning("[%s] run 因登入 gate 失敗而中止: %s", label, exc)
             return False
         logger.exception("[%s] session 發生錯誤", label)
