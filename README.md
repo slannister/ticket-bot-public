@@ -14,7 +14,7 @@ tixcraft 自動搶票機器人。支援 Telegram / Discord 遠端指令控制，
 - **釋票監測** — 持續刷新區域頁，偵測到票自動搶，中斷自動重啟
 - **NTP 精準倒數** — 同步網路時間，開賣瞬間啟動（毫秒級精度）
 - **即將開賣自動刷新** — 偵測 coming soon 頁面，隨機 2-5 秒間隔刷新
-- **多帳號並行** — 多 session 同時搶，第一個成功即取消其餘
+- **多帳號並行** — 多 session 同時搶，所有帳號都會跑完自己的流程
 - **預售驗證自動填入** — 卡號前綴 / presale code 自動填寫（jQuery AJAX 提交）
 
 ### 反偵測
@@ -175,7 +175,7 @@ ticket-bot run [--event X] [--date X]     # 搶票
                 [--dry-run] [--parallel]
                 [--api]
 ticket-bot watch [--interval 3.0]         # 釋票監測
-ticket-bot countdown [--parallel]         # NTP 精準倒數搶票
+ticket-bot countdown [--parallel] [--api] # NTP 精準倒數搶票
 ticket-bot bot [-p telegram|discord|all]  # 啟動 Bot
 ticket-bot monitor KEYWORDS              # Ticketmaster 事件監控
 ticket-bot label [--dir PATH]            # 互動式驗證碼標記
@@ -241,6 +241,8 @@ Full API 模式：
   ├── GET  /ticket/area/       → parse_area_list()
   └── POST /ticket/ticket/     → 建立待付款訂單（不自動送出付款）
 ```
+
+`ticket-bot countdown --api` 會先等 `sale_time`，時間到後使用 API 流程搶票；搭配 `--parallel` 時，所有 sessions 都會跑完，不會因第一個帳號成功就取消其他帳號。
 
 ## 雲端部署（GCP）
 

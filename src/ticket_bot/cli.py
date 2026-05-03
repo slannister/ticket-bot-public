@@ -130,6 +130,24 @@ async def _run_single_session(cfg, ev, session, dry_run: bool, use_api: bool = F
         await bot.close()
 
 
+async def _run_parallel_sessions_all(cfg, ev, sessions, dry_run: bool, use_api: bool = False) -> bool:
+    """並行執行所有 sessions，且不因任一成功而取消其他帳號。"""
+    tasks = [
+        asyncio.create_task(_run_single_session(cfg, ev, sess, dry_run, use_api=use_api))
+        for sess in sessions
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    any_success = False
+    for sess, result in zip(sessions, results):
+        if isinstance(result, Exception):
+            logger.exception("[%s] 並行 session 發生錯誤", sess.name, exc_info=result)
+            continue
+        if result is True:
+            any_success = True
+    return any_success
+
+
 def _plan_watch_targets(targets, sessions, parallel: bool):
     """規劃 watch 任務的事件/session 對應。
 
@@ -449,26 +467,7 @@ def run(ctx, event, date_kw, area_kw, ticket_count, dry_run, parallel, api):
         for ev in targets:
             if parallel and len(sessions) > 1:
                 click.echo(f"並行搶票: {ev.name} ({len(sessions)} 個 sessions)")
-                tasks = [
-                    asyncio.create_task(_run_single_session(cfg, ev, sess, dry_run, use_api=api))
-                    for sess in sessions
-                ]
-                # 任一 session 成功即可，取消其餘
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-
-                any_success = any(t.result() for t in done if not t.cancelled())
-
-                if any_success:
-                    # 有人搶到了，取消剩餘
-                    for t in pending:
-                        t.cancel()
-                    click.echo(f"已有 session 搶票成功，取消剩餘 {len(pending)} 個 sessions")
-                else:
-                    # 第一個完成但失敗了，等其餘跑完
-                    if pending:
-                        results = await asyncio.gather(*pending, return_exceptions=True)
-                        any_success = any(r is True for r in results)
-
+                any_success = await _run_parallel_sessions_all(cfg, ev, sessions, dry_run, use_api=api)
                 if not any_success:
                     await _notify_all(cfg, ev.name, ev.url, "搶票失敗（全部 sessions）", platform=ev.platform)
             else:
@@ -611,8 +610,9 @@ def watch(ctx, event, date_kw, area_kw, ticket_count, interval, parallel):
 @cli.command()
 @click.option("--event", help="指定活動名稱（部分比對）")
 @click.option("--parallel", "-p", is_flag=True, help="多 session 並行搶票")
+@click.option("--api", is_flag=True, help="到開賣時間後使用 API 高速搶票流程")
 @click.pass_context
-def countdown(ctx, event, parallel):
+def countdown(ctx, event, parallel, api):
     """倒數計時模式，精準開賣時啟動"""
     from datetime import datetime
 
@@ -628,7 +628,6 @@ def countdown(ctx, event, parallel):
     sessions = cfg.sessions
 
     async def _countdown():
-        from ticket_bot.platforms.tixcraft import TixcraftBot
         from ticket_bot.platforms.tixcraft_api import PerimeterXBlockedError
         from ticket_bot.utils.timer import countdown_activate
         import time as _time
@@ -660,7 +659,7 @@ def countdown(ctx, event, parallel):
             # 預熱所有 sessions
             bots = []
             for sess in sessions:
-                bot = TixcraftBot(cfg, ev, session=sess)
+                bot = _create_platform_bot(cfg, ev, sess, use_api=api)
                 await bot.start_browser()
                 await bot.pre_warm()
                 bots.append((bot, sess))
@@ -672,7 +671,7 @@ def countdown(ctx, event, parallel):
                 # --- 第一輪：高速搶票 ---
                 first_success = False
                 if parallel and len(bots) > 1:
-                    click.echo(f"開搶！並行 {len(bots)} 個 sessions")
+                    click.echo(f"開搶！並行 {len(bots)} 個 sessions（全部帳號都會跑完）")
                     tasks = []
                     for bot, sess in bots:
                         async def _bot_run(b=bot, s=sess):
@@ -686,19 +685,20 @@ def countdown(ctx, event, parallel):
                                 return False
                         tasks.append(asyncio.create_task(_bot_run()))
 
-                    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                    first_success = any(t.result() for t in done if not t.cancelled())
-                    if first_success:
-                        for t in pending:
-                            t.cancel()
-                    else:
-                        if pending:
-                            await asyncio.gather(*pending, return_exceptions=True)
+                    results = await asyncio.gather(*tasks, return_exceptions=True)
+                    first_success = any(result is True for result in results)
                 else:
                     bot, sess = bots[0]
                     first_success = await bot.run()
                     if first_success:
                         await _notify_all(cfg, ev.name, ev.url, "搶票成功")
+
+                if api:
+                    if first_success:
+                        click.echo("API 倒數搶票完成，全部 sessions 已跑完。")
+                    else:
+                        click.echo("API 倒數搶票未成功，全部 sessions 已跑完。")
+                    return
 
                 # --- 第一輪結束，自動切換 watch 釋票模式 ---
                 if first_success:

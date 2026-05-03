@@ -1078,6 +1078,56 @@ async def test_full_run_uses_ensure_login_gate(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_full_run_reuses_prewarmed_browser(monkeypatch):
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full", pre_warm=True),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = object()
+
+    called = {"start": 0, "prewarm": 0, "open": 0, "gate": 0}
+
+    async def fake_start_browser():
+        called["start"] += 1
+
+    async def fake_pre_warm():
+        called["prewarm"] += 1
+
+    async def fake_open_page(_url: str):
+        called["open"] += 1
+
+    async def fake_is_login_required(_url: str = ""):
+        return False
+
+    async def fake_ensure_login_gate(timeout: float = 120.0):
+        called["gate"] += 1
+
+    async def fake_wait_for_browser_session_ready(timeout: float = 20.0):
+        return None
+
+    async def fake_init_http():
+        return None
+
+    async def fake_api_loop():
+        return True
+
+    monkeypatch.setattr(bot, "start_browser", fake_start_browser)
+    monkeypatch.setattr(bot, "pre_warm", fake_pre_warm)
+    monkeypatch.setattr(bot, "_open_page", fake_open_page)
+    monkeypatch.setattr(bot, "_is_login_required", fake_is_login_required)
+    monkeypatch.setattr(bot, "ensure_login_gate", fake_ensure_login_gate)
+    monkeypatch.setattr(bot, "_wait_for_browser_session_ready", fake_wait_for_browser_session_ready)
+    monkeypatch.setattr(bot, "_init_http", fake_init_http)
+    monkeypatch.setattr(bot, "_api_loop", fake_api_loop)
+
+    ok = await bot.run()
+
+    assert ok is True
+    assert called == {"start": 0, "prewarm": 0, "open": 0, "gate": 1}
+
+
+@pytest.mark.asyncio
 async def test_api_loop_stops_retry_when_order_blocked_403(monkeypatch):
     config = AppConfig(
         browser=BrowserConfig(engine="nodriver", api_mode="full"),

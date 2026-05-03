@@ -949,13 +949,18 @@ class TixcraftApiBot(TixcraftBot):
             return await super().run()
 
         # ── Full API 模式 ──
-        await self.start_browser()
+        # countdown 會先啟動並預熱瀏覽器；此時不可再 launch 第二個 browser，
+        # 否則同一個 user_data_dir 可能被 profile lock 卡住。
+        if self.page is None:
+            await self.start_browser()
 
-        # 預熱 + 確認登入
-        if self.config.browser.pre_warm:
-            await self.pre_warm()
+            # 預熱 + 確認登入
+            if self.config.browser.pre_warm:
+                await self.pre_warm()
+            else:
+                await self._open_page(self.event.url)
         else:
-            await self._open_page(self.event.url)
+            logger.info("使用已預熱的瀏覽器，直接開始 API 搶票")
 
         # Full 模式也使用與瀏覽器模式一致的登入 gate，避免流程跑到 order 才發現未登入。
         if self.config.browser.headless and await self._is_login_required():
