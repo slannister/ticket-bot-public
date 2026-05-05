@@ -95,7 +95,8 @@ ticket-bot login
 ```bash
 # CLI 模式
 ticket-bot run
-
+ticket-bot countdown --api --parallel # 倒數模式且多個帳號並行
+ticket-bot run --api --parallel      # 直接購票且多個帳號並行
 # 或啟動 Telegram Bot 遠端控制
 ticket-bot bot -p telegram
 ```
