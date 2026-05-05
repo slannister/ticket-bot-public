@@ -71,6 +71,25 @@ def test_solve_with_retry_needs_multiple(mock_ddddocr):
     assert call_count == 2
 
 
+def test_solve_with_retry_uses_fixed_config_threshold_not_bandit(mock_ddddocr):
+    """固定使用 config 的 confidence_threshold，不再由 bandit 動態選擇"""
+    from ticket_bot.captcha.solver import CaptchaSolver
+
+    mock_ddddocr.classification.side_effect = [
+        {"text": "abcd", "confidence": 0.5},
+        {"text": "efgh", "confidence": 0.95},
+    ]
+
+    cfg = CaptchaConfig(confidence_threshold=0.8, max_attempts=3, preprocess=False)
+    solver = CaptchaSolver(cfg)
+    solver.bandit.select = MagicMock(return_value=0.2)
+
+    result = solver.solve_with_retry(lambda: b"image")
+
+    assert result == "efgh"
+    solver.bandit.select.assert_not_called()
+
+
 def test_solve_with_retry_exhausted(mock_ddddocr):
     """全部嘗試信心都不足 → 回傳最後結果"""
     from ticket_bot.captcha.solver import CaptchaSolver
@@ -102,6 +121,29 @@ async def test_asolve_with_retry(mock_ddddocr):
 
     result = await solver.asolve_with_retry(fetch)
     assert result == "qrst"
+
+
+@pytest.mark.asyncio
+async def test_asolve_with_retry_uses_fixed_config_threshold_not_bandit(mock_ddddocr):
+    """async 版本也固定使用 config 的 confidence_threshold"""
+    from ticket_bot.captcha.solver import CaptchaSolver
+
+    mock_ddddocr.classification.side_effect = [
+        {"text": "abcd", "confidence": 0.5},
+        {"text": "qrst", "confidence": 0.95},
+    ]
+
+    cfg = CaptchaConfig(confidence_threshold=0.8, max_attempts=3, preprocess=False)
+    solver = CaptchaSolver(cfg)
+    solver.bandit.select = MagicMock(return_value=0.2)
+
+    async def fetch():
+        return b"image"
+
+    result = await solver.asolve_with_retry(fetch)
+
+    assert result == "qrst"
+    solver.bandit.select.assert_not_called()
 
 
 def test_custom_charset_txt_support(tmp_path, mock_ddddocr):

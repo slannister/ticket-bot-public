@@ -82,7 +82,7 @@ class CaptchaSolver:
             self._collect_dir.mkdir(parents=True, exist_ok=True)
             logger.info("驗證碼收集已啟用，儲存到: %s", self._collect_dir)
 
-        # RL: Thompson Sampling bandit 動態調整 confidence threshold
+        # 保留舊 bandit 物件相容既有統計/測試，但驗證碼重試改用固定 config threshold。
         self.bandit = ThresholdBandit()
 
     def _save_sample(self, image_bytes: bytes, text: str = "", confidence: float = 0.0):
@@ -236,14 +236,14 @@ class CaptchaSolver:
             return "", 0.0
 
     def solve_with_retry(self, fetch_image) -> str:
-        """同步重試 — 使用 bandit 動態選擇 threshold"""
-        threshold = self.bandit.select()
+        """同步重試 — 使用固定 confidence threshold。"""
+        threshold = float(self.config.confidence_threshold)
         text = ""
         for attempt in range(self.config.max_attempts):
             image_bytes = fetch_image()
             text, confidence = self.solve(image_bytes)
             if confidence >= threshold:
-                logger.info("Bandit threshold=%.2f, 通過 (conf=%.2f)", threshold, confidence)
+                logger.debug("固定 captcha threshold=%.2f, 通過 (conf=%.2f)", threshold, confidence)
                 return text
             logger.warning(
                 "第 %d 次嘗試信心不足 (%.2f < %.2f)，刷新...",
@@ -254,18 +254,22 @@ class CaptchaSolver:
         return text
 
     def report_captcha_result(self, success: bool):
-        """回報 captcha 提交結果給 bandit 學習"""
-        self.bandit.update(success=success)
+        """固定 threshold 模式不再回寫 captcha bandit。"""
+        logger.debug(
+            "captcha threshold 固定為 %.2f，略過 bandit 更新 (success=%s)",
+            self.config.confidence_threshold,
+            success,
+        )
 
     async def asolve_with_retry(self, fetch_image) -> str:
-        """異步重試 — 使用 bandit 動態選擇 threshold"""
-        threshold = self.bandit.select()
+        """異步重試 — 使用固定 confidence threshold。"""
+        threshold = float(self.config.confidence_threshold)
         text = ""
         for attempt in range(self.config.max_attempts):
             image_bytes = await fetch_image()
             text, confidence = self.solve(image_bytes)
             if confidence >= threshold:
-                logger.info("Bandit threshold=%.2f, 通過 (conf=%.2f)", threshold, confidence)
+                logger.debug("固定 captcha threshold=%.2f, 通過 (conf=%.2f)", threshold, confidence)
                 return text
             logger.warning(
                 "第 %d 次嘗試信心不足 (%.2f < %.2f)，刷新...",
