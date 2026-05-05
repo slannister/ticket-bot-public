@@ -1335,8 +1335,8 @@ class TixcraftApiBot(TixcraftBot):
             return None
 
         # 建立候選區域清單：
-        # - 有指定 area_keyword 時，只在符合關鍵字的區域內輪替，避免買到未指定票價/區域。
-        # - 沒指定 area_keyword 時，才輪替全部可用區域。
+        # 1) 先放符合 area_keyword 的可用區域
+        # 2) 再接其他可用區域（供 fallback/輪替）
         candidates = list(available)
         area_kw = self.event.area_keyword
         if area_kw:
@@ -1344,13 +1344,19 @@ class TixcraftApiBot(TixcraftBot):
             if not matched:
                 sold_out_hits = [text for text in sold_out if matches_any_keyword(text, area_kw)]
                 if sold_out_hits:
-                    self.last_error = f"步驟2 區域：指定區域已售完 ({area_kw})"
+                    logger.warning(
+                        "API: 步驟2 區域：指定區域已售完 (%s)，fallback 至其他可用區域",
+                        area_kw,
+                    )
                 else:
-                    self.last_error = f"步驟2 區域：找不到符合關鍵字的可用區域 ({area_kw})"
-                logger.warning("API: %s", self.last_error)
-                return None
+                    logger.warning(
+                        "API: 步驟2 區域：找不到符合關鍵字的可用區域 (%s)，fallback 至其他可用區域",
+                        area_kw,
+                    )
             else:
-                candidates = matched
+                matched_hrefs = {a.get("href", "") for a in matched}
+                fallback = [a for a in available if a.get("href", "") not in matched_hrefs]
+                candidates = matched + fallback
 
         if not candidates:
             self.last_error = f"步驟2 區域：找不到可用區域 ({area_info['total']} 區)"

@@ -2055,7 +2055,7 @@ async def test_select_game_candidates_api_can_filter_single_keyword():
 
 
 @pytest.mark.asyncio
-async def test_select_area_api_rejects_when_keyword_area_is_sold_out(monkeypatch):
+async def test_select_area_api_falls_back_to_other_available_area_when_keyword_area_is_sold_out(monkeypatch):
     config = AppConfig(
         browser=BrowserConfig(engine="nodriver"),
         events=[
@@ -2087,8 +2087,8 @@ async def test_select_area_api_rejects_when_keyword_area_is_sold_out(monkeypatch
 
     selected = await bot._select_area_api("https://tixcraft.com/ticket/area/26_ive/22287")
 
-    assert selected is None
-    assert "指定區域已售完" in bot.last_error
+    assert selected == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/1"
+    assert bot.last_error == ""
 
 
 @pytest.mark.asyncio
@@ -2127,7 +2127,7 @@ async def test_select_area_api_can_select_standing_area_keyword(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_select_area_api_rejects_when_keyword_area_not_found(monkeypatch):
+async def test_select_area_api_falls_back_to_other_available_area_when_keyword_area_not_found(monkeypatch):
     config = AppConfig(
         browser=BrowserConfig(engine="nodriver"),
         events=[
@@ -2159,8 +2159,8 @@ async def test_select_area_api_rejects_when_keyword_area_not_found(monkeypatch):
 
     selected = await bot._select_area_api("https://tixcraft.com/ticket/area/26_ive/22287")
 
-    assert selected is None
-    assert "找不到符合關鍵字" in bot.last_error
+    assert selected == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/1"
+    assert bot.last_error == ""
 
 
 @pytest.mark.asyncio
@@ -2208,7 +2208,7 @@ async def test_select_area_api_rotates_available_areas_within_same_area_url(monk
 
 
 @pytest.mark.asyncio
-async def test_select_area_api_rotates_only_keyword_matched_areas(monkeypatch):
+async def test_select_area_api_rotates_from_keyword_match_to_other_available_areas(monkeypatch):
     config = AppConfig(
         browser=BrowserConfig(engine="nodriver"),
         events=[
@@ -2216,7 +2216,7 @@ async def test_select_area_api_rotates_only_keyword_matched_areas(monkeypatch):
                 name="IVE",
                 platform="tixcraft",
                 url="https://tixcraft.com/activity/game/26_ive",
-                area_keyword="C21, A12",
+                area_keyword="C21",
             )
         ],
     )
@@ -2245,9 +2245,9 @@ async def test_select_area_api_rotates_only_keyword_matched_areas(monkeypatch):
     selected3 = await bot._select_area_api(area_url)
     selected4 = await bot._select_area_api(area_url)
 
-    assert selected1 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/1"
-    assert selected2 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/21"
-    assert selected3 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/1"
+    assert selected1 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/21"
+    assert selected2 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/1"
+    assert selected3 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/2"
     assert selected4 == "https://tixcraft.com/ticket/ticket/26_ive/22287/1/21"
 
 
