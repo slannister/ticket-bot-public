@@ -937,8 +937,45 @@ class TixcraftApiBot(TixcraftBot):
         if not await self._is_browser_blocked_page():
             return False
 
+        if self.config.browser.api_mode == "full":
+            state, reason = self._classify_recent_order_dialogs()
+            if state == "existing_order":
+                logger.warning("API: %s", reason)
+                return False
+
         self._set_order_blocked_error(observed_url, stage=stage)
         return True
+
+    def _recent_browser_dialog_messages(self) -> list[str]:
+        if not self.page:
+            return []
+        raw_messages = getattr(self.page, "_dialog_messages", [])
+        if not isinstance(raw_messages, list):
+            return []
+        return [str(message) for message in raw_messages if message]
+
+    def _classify_recent_order_dialogs(self) -> tuple[str, str]:
+        messages = self._recent_browser_dialog_messages()
+        if not messages:
+            return "", ""
+
+        text = "\n".join(messages[-8:])
+        if (
+            "#E0007" in text
+            or "已超過每場訂購張數限制" in text
+            or "超過每場訂購張數限制" in text
+            or "訂購張數限制" in text
+        ):
+            return "existing_order", "已達每場訂購張數限制，帳號可能已有待付款訂單；請到會員訂單確認"
+
+        if (
+            "#E0016" in text
+            or "無足夠連續座位" in text
+            or "選購條件已無足夠" in text
+        ):
+            return "failed", "選購條件已無足夠連續座位"
+
+        return "", ""
 
     @staticmethod
     def _classify_full_order_page(html: str) -> tuple[str, str]:
@@ -982,11 +1019,23 @@ class TixcraftApiBot(TixcraftBot):
         last_url = url_hint
         last_reason = "尚未讀取訂單頁"
         for attempt in range(max(1, attempts)):
+            dialog_state, dialog_reason = self._classify_recent_order_dialogs()
+            if dialog_state == "existing_order":
+                return True, last_url, dialog_reason
+            if dialog_state == "failed":
+                return False, last_url, dialog_reason
+
             try:
                 current_url = await self._current_url()
             except Exception:
                 current_url = last_url
             last_url = current_url or last_url
+
+            dialog_state, dialog_reason = self._classify_recent_order_dialogs()
+            if dialog_state == "existing_order":
+                return True, last_url, dialog_reason
+            if dialog_state == "failed":
+                return False, last_url, dialog_reason
 
             if "/login" in last_url:
                 return False, last_url, f"被導到登入頁 ({last_url})"
@@ -1554,7 +1603,10 @@ class TixcraftApiBot(TixcraftBot):
                             url_hint=redirect_url
                         )
                         if ready:
-                            logger.info("🎉 訂單已建立 (URL: %s, %s)", final_url, reason)
+                            if "訂購張數限制" in reason or "可能已有" in reason:
+                                logger.info("🎉 偵測到帳號已有票數占用 (URL: %s, %s)", final_url, reason)
+                            else:
+                                logger.info("🎉 訂單已建立 (URL: %s, %s)", final_url, reason)
                             logger.info("full 模式不會自動送出結帳；請在 10 分鐘內到會員頁手動點選結帳。")
                             logger.info("若為 headless 模式，請用同帳號開啟 https://tixcraft.com/order 完成付款。")
                             return True
