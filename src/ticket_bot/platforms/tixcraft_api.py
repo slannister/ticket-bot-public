@@ -1012,10 +1012,15 @@ class TixcraftApiBot(TixcraftBot):
         self,
         *,
         url_hint: str = "",
-        attempts: int = 60,
+        attempts: int = 20,
         interval: float = 0.5,
     ) -> tuple[bool, str, str]:
-        """等待 full 模式 order 頁從處理中進入可付款狀態。"""
+        """確認 full 模式送單後狀態。
+
+        full 模式不自動送出付款；POST 302 到 order/checkout 已代表送單被接受。
+        後續瀏覽器頁面可能因 headless 或風控長時間停在處理中，這時應停止重試
+        並請使用者到會員訂單確認，而不是把已占用的訂單誤判為失敗。
+        """
         last_url = url_hint
         last_reason = "尚未讀取訂單頁"
         for attempt in range(max(1, attempts)):
@@ -1052,7 +1057,7 @@ class TixcraftApiBot(TixcraftBot):
                 html = ""
 
             if html and detect_blocked_page(html):
-                return False, last_url, f"訂單頁命中封鎖頁 ({last_url})"
+                return True, last_url, "送單已被接受，但訂單頁被 Browsing Activity 擋住；請到會員訂單確認"
 
             if "/ticket/order" in last_url or "/ticket/checkout" in last_url or last_url.rstrip("/").endswith("/order"):
                 state, reason = self._classify_full_order_page(html)
@@ -1069,6 +1074,9 @@ class TixcraftApiBot(TixcraftBot):
                     await self.page.sleep(interval)
                 except Exception:
                     await asyncio.sleep(interval)
+
+        if "/ticket/order" in last_url or "/ticket/checkout" in last_url or last_url.rstrip("/").endswith("/order"):
+            return True, last_url, f"送單已被接受，但{last_reason}；請到會員訂單確認"
 
         return False, last_url, last_reason
 
@@ -1591,7 +1599,7 @@ class TixcraftApiBot(TixcraftBot):
                         await self.page.goto(redirect_url)
                     except Exception:
                         pass
-                    if await self._mark_order_blocked_if_detected(
+                    if self.config.browser.api_mode != "full" and await self._mark_order_blocked_if_detected(
                         stage="POST 301 後首個 order 載入",
                         url_hint=redirect_url,
                     ):
@@ -1603,8 +1611,11 @@ class TixcraftApiBot(TixcraftBot):
                             url_hint=redirect_url
                         )
                         if ready:
+                            self.last_error = ""
                             if "訂購張數限制" in reason or "可能已有" in reason:
                                 logger.info("🎉 偵測到帳號已有票數占用 (URL: %s, %s)", final_url, reason)
+                            elif "送單已被接受" in reason:
+                                logger.info("🎉 訂單送單已接受 (URL: %s, %s)", final_url, reason)
                             else:
                                 logger.info("🎉 訂單已建立 (URL: %s, %s)", final_url, reason)
                             logger.info("full 模式不會自動送出結帳；請在 10 分鐘內到會員頁手動點選結帳。")
