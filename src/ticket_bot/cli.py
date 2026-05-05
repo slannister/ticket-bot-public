@@ -677,11 +677,16 @@ def countdown(ctx, event, parallel, api):
                         async def _bot_run(b=bot, s=sess):
                             try:
                                 success = await b.run()
+                                if api:
+                                    status = "成功" if success else "失敗"
+                                    click.echo(f"[{s.name}] API 倒數搶票{status}")
                                 if success:
                                     await _notify_all(cfg, ev.name, ev.url, f"搶票成功 (session: {s.name})")
                                 return success
                             except Exception:
                                 logger.exception("[%s] 搶票錯誤", s.name)
+                                if api:
+                                    click.echo(f"[{s.name}] API 倒數搶票失敗")
                                 return False
                         tasks.append(asyncio.create_task(_bot_run()))
 
@@ -690,6 +695,9 @@ def countdown(ctx, event, parallel, api):
                 else:
                     bot, sess = bots[0]
                     first_success = await bot.run()
+                    if api:
+                        status = "成功" if first_success else "失敗"
+                        click.echo(f"[{sess.name}] API 倒數搶票{status}")
                     if first_success:
                         await _notify_all(cfg, ev.name, ev.url, "搶票成功")
 

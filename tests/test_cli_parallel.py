@@ -123,3 +123,38 @@ def test_countdown_api_parallel_waits_for_all_sessions(monkeypatch, tmp_path):
     assert started == ["account_a", "account_b"]
     assert prewarmed == ["account_a", "account_b"]
     assert completed == ["account_a", "account_b"]
+
+
+def test_countdown_api_parallel_reports_each_session_result(monkeypatch, tmp_path):
+    config_path = _write_parallel_config(tmp_path)
+
+    class FakeCountdownBot:
+        def __init__(self, session_name: str):
+            self.session_name = session_name
+
+        async def start_browser(self):
+            return None
+
+        async def pre_warm(self):
+            return None
+
+        async def run(self):
+            return self.session_name == "account_a"
+
+        async def close(self):
+            return None
+
+    def fake_create_platform_bot(_cfg, _ev, session, use_api=False):
+        return FakeCountdownBot(session.name)
+
+    async def fake_countdown_activate(_sale_time, action, latency_ms=None):
+        await action()
+
+    monkeypatch.setattr("ticket_bot.cli._create_platform_bot", fake_create_platform_bot)
+    monkeypatch.setattr("ticket_bot.utils.timer.countdown_activate", fake_countdown_activate)
+
+    result = CliRunner().invoke(cli, ["--config", config_path, "countdown", "--api", "--parallel"])
+
+    assert result.exit_code == 0, result.output
+    assert "[account_a] API 倒數搶票成功" in result.output
+    assert "[account_b] API 倒數搶票失敗" in result.output
