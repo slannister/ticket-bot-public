@@ -17,6 +17,20 @@ from ticket_bot.platforms.tixcraft_api import (
 from ticket_bot.platforms.tixcraft_parser import matches_any_keyword, split_match_keywords
 
 
+ORDER_READY_HTML = """
+<html>
+  <body>
+    <form id="checkout-form">
+      <input type="hidden" name="_csrf" value="order-token" />
+      <input type="radio" name="CheckoutForm[paymentId]" value="credit" checked />
+      <input type="radio" name="CheckoutForm[shipmentId]" value="ibon" checked />
+      <button type="submit" class="btn-primary">確認付款</button>
+    </form>
+  </body>
+</html>
+"""
+
+
 def test_load_cookies_from_json_preserves_browser_values(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "tixcraft_cookies.json").write_text(
@@ -269,7 +283,7 @@ async def test_fill_ticket_form_api_syncs_api_auth_cookies_before_order_handoff(
 
         async def evaluate(self, expression):
             if expression == "document.documentElement.outerHTML":
-                return "<html><body>order ready</body></html>"
+                return ORDER_READY_HTML
             return None
 
     class FakeResp:
@@ -376,7 +390,7 @@ async def test_fill_ticket_form_api_full_mode_stops_at_order_page_without_auto_c
 
         async def evaluate(self, expression):
             if expression == "document.documentElement.outerHTML":
-                return "<html><body>order ready</body></html>"
+                return ORDER_READY_HTML
             return None
 
     class FakeResp:
@@ -433,6 +447,85 @@ async def test_fill_ticket_form_api_full_mode_stops_at_order_page_without_auto_c
     assert calls["handle_order"] == 0
     assert bot.page.url == "https://tixcraft.com/ticket/order"
     assert bot.last_error == ""
+
+
+@pytest.mark.asyncio
+async def test_fill_ticket_form_api_full_mode_rejects_unconfirmed_order_page(monkeypatch):
+    class FakePage:
+        def __init__(self):
+            self.synced = []
+            self.url = "https://tixcraft.com/ticket/ticket/demo"
+
+        async def get_all_cookies(self):
+            return [{"name": "TIXUISID", "value": "sid-before"}]
+
+        async def set_cookies(self, cookies):
+            self.synced.extend(cookies)
+
+        async def goto(self, url):
+            self.url = url
+
+        async def sleep(self, _seconds):
+            return None
+
+        async def current_url(self):
+            return self.url
+
+        async def evaluate(self, expression):
+            if expression == "document.documentElement.outerHTML":
+                return "<html><body>請稍候，系統正在處理您的訂單...</body></html>"
+            return None
+
+    class FakeResp:
+        def __init__(self, *, text="", status_code=200, headers=None, url="https://tixcraft.com/ticket/ticket/demo"):
+            self.text = text
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.url = url
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot.page = FakePage()
+    bot._http = SimpleNamespace(cookies={"TIXUISID": "sid-from-api"})
+
+    ticket_html = """
+    <form>
+      <input type="hidden" name="_csrf" value="token-1" />
+      <select name="TicketForm[ticketPrice][0]">
+        <option value="0">0</option>
+        <option value="1">1</option>
+      </select>
+    </form>
+    """
+
+    async def fake_api_get(_url, referer="", follow_redirects=False):
+        return FakeResp(text=ticket_html, status_code=200, url="https://tixcraft.com/ticket/ticket/demo")
+
+    async def fake_api_post(_url, _data, referer=""):
+        return FakeResp(status_code=302, headers={"Location": "/ticket/order"})
+
+    async def fake_solve_captcha(_referer_url):
+        return "abcd"
+
+    async def forbidden_handle_order():
+        raise AssertionError("full mode should not auto-checkout")
+
+    async def forbidden_write_checkout_relay(_checkout_url):
+        raise AssertionError("full mode should not write checkout relay for auto-checkout handoff")
+
+    monkeypatch.setattr(bot, "_api_get", fake_api_get)
+    monkeypatch.setattr(bot, "_api_post", fake_api_post)
+    monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
+    monkeypatch.setattr(bot, "_handle_order", forbidden_handle_order)
+    monkeypatch.setattr(bot, "_write_checkout_relay", forbidden_write_checkout_relay)
+
+    ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
+
+    assert ok is False
+    assert "訂單頁尚未確認成立" in bot.last_error
 
 
 @pytest.mark.asyncio
@@ -541,7 +634,7 @@ async def test_fill_ticket_form_api_skips_sold_out_ticket_price_select(monkeypat
 
         async def evaluate(self, expression):
             if expression == "document.documentElement.outerHTML":
-                return "<html><body>order ready</body></html>"
+                return ORDER_READY_HTML
             return None
 
     class FakeResp:

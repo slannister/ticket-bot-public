@@ -940,6 +940,89 @@ class TixcraftApiBot(TixcraftBot):
         self._set_order_blocked_error(observed_url, stage=stage)
         return True
 
+    @staticmethod
+    def _classify_full_order_page(html: str) -> tuple[str, str]:
+        """判斷 full 模式的 order 頁是否真的已出現可付款訂單。
+
+        只到 /ticket/order URL 不足以代表訂單成立；該頁可能仍在 Sit tight
+        或稍後被伺服器取消。必須看到可操作的付款/取票/確認表單，或會員訂單
+        頁明確出現待付款訂單資訊，才算成功。
+        """
+        import re
+
+        text = re.sub(r"<[^>]+>", " ", html or "")
+        text = re.sub(r"\s+", " ", text).strip()
+        if re.search(r"sit tight|securing your|請稍候|處理中|processing|系統正在處理", text, re.IGNORECASE):
+            return "pending", "訂單頁仍在處理中"
+
+        has_csrf = bool(re.search(r'name=["\']_csrf["\']', html or "", re.IGNORECASE))
+        has_checkout_form = bool(
+            re.search(r'name=["\']CheckoutForm\[[^"\']+\]["\']', html or "", re.IGNORECASE)
+        )
+        has_action_button = bool(
+            re.search(r"<(?:button|input|a)\b[^>]*(確認付款|確認|結帳|checkout|送出|submit)", html or "", re.IGNORECASE)
+            or re.search(r"(確認付款|結帳|checkout|送出)", text, re.IGNORECASE)
+        )
+        if has_csrf and (has_checkout_form or has_action_button):
+            return "ready", "訂單付款/確認表單已出現"
+
+        if re.search(r"待付款|未付款|付款期限|訂單編號|訂單號碼|付款資訊", text, re.IGNORECASE):
+            return "ready", "會員訂單頁已出現待付款資訊"
+
+        return "unknown", f"訂單頁未出現付款表單: {text[:120]}"
+
+    async def _wait_for_full_order_ready(
+        self,
+        *,
+        url_hint: str = "",
+        attempts: int = 60,
+        interval: float = 0.5,
+    ) -> tuple[bool, str, str]:
+        """等待 full 模式 order 頁從處理中進入可付款狀態。"""
+        last_url = url_hint
+        last_reason = "尚未讀取訂單頁"
+        for attempt in range(max(1, attempts)):
+            try:
+                current_url = await self._current_url()
+            except Exception:
+                current_url = last_url
+            last_url = current_url or last_url
+
+            if "/login" in last_url:
+                return False, last_url, f"被導到登入頁 ({last_url})"
+
+            fail_back = ["/ticket/area/", "/ticket/ticket/", "/activity/game/"]
+            if any(p in last_url for p in fail_back) or last_url.rstrip("/").endswith("tixcraft.com"):
+                return False, last_url, f"被踢回非訂單頁 ({last_url})"
+
+            html = ""
+            try:
+                page_html = await self.page.evaluate("document.documentElement.outerHTML")
+                html = page_html if isinstance(page_html, str) else str(page_html or "")
+            except Exception:
+                html = ""
+
+            if html and detect_blocked_page(html):
+                return False, last_url, f"訂單頁命中封鎖頁 ({last_url})"
+
+            if "/ticket/order" in last_url or "/ticket/checkout" in last_url or last_url.rstrip("/").endswith("/order"):
+                state, reason = self._classify_full_order_page(html)
+                last_reason = reason
+                if state == "ready":
+                    return True, last_url, reason
+                if attempt % 10 == 0:
+                    logger.info("等待訂單頁確認成立 (%d/%d): %s", attempt + 1, attempts, reason)
+            else:
+                last_reason = f"送單後停在未知頁面 ({last_url})"
+
+            if attempt < attempts - 1:
+                try:
+                    await self.page.sleep(interval)
+                except Exception:
+                    await asyncio.sleep(interval)
+
+        return False, last_url, last_reason
+
     # ── Full API 模式 run() ───────────────────────────────────
 
     async def run(self) -> bool:
@@ -1467,37 +1550,18 @@ class TixcraftApiBot(TixcraftBot):
                         return False
                     if self.config.browser.api_mode == "full":
                         # full 模式只送單到訂單頁，不自動進付款流程，避免誤關視窗造成付款狀態遺失。
-                        try:
-                            final_url = await self._current_url()
-                        except Exception:
-                            final_url = redirect_url
-
-                        if "/login" in final_url:
-                            await self._restore_browser_auth_cookies(auth_snapshot)
-                            self.last_error = f"步驟4 送單後：被導到登入頁 ({final_url})"
-                            logger.warning("API: %s", self.last_error)
-                            return False
-
-                        fail_back = ["/ticket/area/", "/ticket/ticket/", "/activity/game/"]
-                        if any(p in final_url for p in fail_back) or final_url.rstrip("/").endswith("tixcraft.com"):
-                            await self._restore_browser_auth_cookies(auth_snapshot)
-                            self.last_error = f"步驟4 送單後：被踢回非訂單頁 ({final_url})"
-                            logger.warning("API: %s", self.last_error)
-                            return False
-
-                        success_patterns = ["/ticket/order", "/ticket/checkout"]
-                        if any(p in final_url for p in success_patterns):
-                            logger.info("🎉 訂單已建立 (URL: %s)", final_url)
+                        ready, final_url, reason = await self._wait_for_full_order_ready(
+                            url_hint=redirect_url
+                        )
+                        if ready:
+                            logger.info("🎉 訂單已建立 (URL: %s, %s)", final_url, reason)
                             logger.info("full 模式不會自動送出結帳；請在 10 分鐘內到會員頁手動點選結帳。")
                             logger.info("若為 headless 模式，請用同帳號開啟 https://tixcraft.com/order 完成付款。")
                             return True
 
-                        if final_url.rstrip("/").endswith("/order") and "/ticket/" not in final_url:
-                            logger.info("🎉 訂單已建立，已進入會員票夾: %s", final_url)
-                            logger.info("full 模式不會自動送出結帳；請在 10 分鐘內手動完成付款。")
-                            return True
-
-                        logger.warning("送單後停在未知頁面: %s，不確定是否成功", final_url)
+                        await self._restore_browser_auth_cookies(auth_snapshot)
+                        self.last_error = f"步驟4 送單後：訂單頁尚未確認成立 ({reason}; URL={final_url})"
+                        logger.warning("API: %s", self.last_error)
                         return False
 
                     logger.info("API 送單成功！切回瀏覽器處理 Sit tight + 付款...")
