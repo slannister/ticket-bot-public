@@ -366,6 +366,21 @@ def list_games(ctx):
     asyncio.run(_list())
 
 
+@cli.command(name="iso-time")
+@click.argument("time_text", nargs=-1, required=True)
+def iso_time(time_text):
+    """將開賣時間轉成 countdown 可用的 ISO 8601 格式"""
+    from ticket_bot.utils.sale_time import parse_sale_time
+
+    raw = " ".join(time_text)
+    parsed = parse_sale_time(raw)
+    if not parsed:
+        raise click.ClickException(
+            "無法解析時間，請使用例如：2026年3月7日(六) 12:00、2026/03/07 12:00、2026-03-07 12:00"
+        )
+    click.echo(parsed)
+
+
 @cli.command()
 @click.option("--platform", type=click.Choice(["auto", "tixcraft", "kktix"]), default="auto", help="登入平台")
 @click.option("--session", "session_name", default="", help="指定登入用 session 名稱（預設第一個）")

@@ -1,6 +1,15 @@
 # Git
 .git
 .gitignore
+.worktrees/
+.DS_Store
+ticket-bot2/
+dist/
+checkout_relay.json
+game_page_debug.html
+ticket_page_debug.html
+practice_result.png
+safe_probe_*.png
 
 # Python
 __pycache__/
@@ -34,6 +43,7 @@ logs/
 config.yaml
 tg_bot.log
 dc_bot.log
+debug_failures/
 
 # IDEs
 .idea/

@@ -6,17 +6,24 @@ services:
     image: ticket-bot:local
     container_name: ticket-bot
     restart: unless-stopped
-    command: ["python", "-m", "ticket_bot", "run"]
+    working_dir: /opt/ticket-bot
+    command: ["countdown", "--api", "--parallel"]
+    # 直接搶票可改用：
+    # command: ["run", "--api", "--parallel"]
     environment:
-      - BROWSER_HEADLESS=true
-      - BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
-      - BROWSER_ENGINE=playwright
-      - BROWSER_API_MODE=full
-    env_file:
-      - .env
+      BROWSER_HEADLESS: "true"
+      BROWSER_EXECUTABLE_PATH: /usr/bin/chromium
+      BROWSER_ENGINE: nodriver
+      BROWSER_API_MODE: full
+    # 遠端 Bot / Ticketmaster / AI 功能需要 .env 時再打開：
+    # env_file:
+    #   - .env
     volumes:
       - ./config.yaml:/opt/ticket-bot/config.yaml:ro
-      - ./tixcraft_cookies.json:/opt/ticket-bot/tixcraft_cookies.json:ro
-      - ./chrome_profile:/opt/ticket-bot/chrome_profile
+      - ./chrome_profile_a:/opt/ticket-bot/chrome_profile_a
+      - ./chrome_profile_b:/opt/ticket-bot/chrome_profile_b
+      # 選用：單一 cookie 檔補登入狀態，多帳號時建議改用 session 專屬 cookie_file。
+      # - ./tixcraft_cookies.json:/opt/ticket-bot/tixcraft_cookies.json:ro
       - ./model:/opt/ticket-bot/model:ro
       - ./logs:/opt/ticket-bot/logs
+    shm_size: "1gb"

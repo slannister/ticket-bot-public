@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 
 from ticket_bot.config import load_config
 from ticket_bot.gemma_client import GemmaClient
+from ticket_bot.utils.sale_time import parse_sale_time
 
 logger = logging.getLogger(__name__)
 
@@ -702,29 +703,7 @@ class TelegramBotRunner:
     @staticmethod
     def _parse_sale_time(text: str) -> str | None:
         """解析各種時間格式 → ISO 8601"""
-        text = text.strip()
-
-        # ISO 8601 already
-        if re.match(r"\d{4}-\d{2}-\d{2}T", text):
-            return text
-
-        # YYYY/MM/DD HH:MM
-        m = re.match(r"(\d{4})/(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})", text)
-        if m:
-            return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}T{int(m.group(4)):02d}:{m.group(5)}:00+08:00"
-
-        # MM/DD HH:MM (auto year)
-        m = re.match(r"(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})", text)
-        if m:
-            year = datetime.now().year
-            return f"{year}-{int(m.group(1)):02d}-{int(m.group(2)):02d}T{int(m.group(3)):02d}:{m.group(4)}:00+08:00"
-
-        # YYYY-MM-DD HH:MM
-        m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})", text)
-        if m:
-            return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}T{int(m.group(4)):02d}:{m.group(5)}:00+08:00"
-
-        return None
+        return parse_sale_time(text)
 
     async def _prompt_missing_fields(self):
         """檢查缺少的欄位，逐一要求使用者輸入"""

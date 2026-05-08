@@ -69,7 +69,7 @@ playwright install chromium
 
 - 公開版不包含 cookies、瀏覽器 profile、私人部署設定、訓練資料與模型產物。
 - 請從 `config.yaml.example`、`config.local.example.yaml`、`config.cloud.example.yaml` 或 `config.aws-tokyo.example.yaml` 複製成你自己的設定檔。
-- Docker 使用者可從 `docker-compose.example.yml` 起步。
+- Docker 使用者可從 `docker-compose.example.yml` 起步，或直接用 `docker build` / `docker run`。
 - 若要從 private repo 匯出公開版快照，請參考 `OPEN_SOURCE_RELEASE.md` 與 `scripts/release/export_public_snapshot.sh`。
 - `ticket-bot2/` 是實驗性 Rust API watcher 參考實作；目前未接回 Python 主線混合模式，請先當 prototype / reference implementation 看待。
 
@@ -79,7 +79,23 @@ playwright install chromium
 
 ```bash
 cp config.yaml.example config.yaml
-cp .env.example .env
+# 只有使用 Telegram / Discord / Ticketmaster / AI 功能時才需要 .env
+# cp .env.example .env
+```
+
+把開賣時間轉成 `sale_time` 可用的 ISO 8601：
+
+```bash
+ticket-bot iso-time "2026年3月7日(六) 12:00"
+# 2026-03-07T12:00:00+08:00
+```
+
+把輸出的值填到 `config.yaml`：
+
+```yaml
+events:
+  - name: "活動名稱"
+    sale_time: "2026-03-07T12:00:00+08:00"
 ```
 
 ### 2. 登入 tixcraft
@@ -97,8 +113,9 @@ ticket-bot login
 ticket-bot run
 ticket-bot countdown --api --parallel # 倒數模式且多個帳號並行
 ticket-bot run --api --parallel      # 直接購票且多個帳號並行
-# 或啟動 Telegram Bot 遠端控制
-ticket-bot bot -p telegram
+
+# 選用：啟動 Telegram Bot 遠端控制（需 .env）
+# ticket-bot bot -p telegram
 ```
 
 ## 設定檔
@@ -158,18 +175,21 @@ proxy:
 ### .env
 
 ```env
-TELEGRAM_BOT_TOKEN=              # TG Bot token
-TELEGRAM_CHAT_ID=                # TG 聊天室 ID
-DISCORD_BOT_TOKEN=               # DC Bot token（選填）
-DISCORD_WEBHOOK_URL=             # DC Webhook（選填）
-ANTHROPIC_API_KEY=               # Claude API（選填，自然語言功能）
-TICKETMASTER_API_KEY=            # Ticketmaster API（選填）
+# 沒有使用遠端 Bot / AI / Ticketmaster 監控時，先保持註解即可。
+# TELEGRAM_BOT_TOKEN=              # TG Bot token
+# TELEGRAM_CHAT_ID=                # TG 聊天室 ID
+# DISCORD_BOT_TOKEN=               # DC Bot token（選填）
+# DISCORD_WEBHOOK_URL=             # DC Webhook（選填）
+# ANTHROPIC_API_KEY=               # Claude API（選填，自然語言功能）
+# TICKETMASTER_API_KEY=            # Ticketmaster API（選填）
 ```
 
 ## CLI 指令
 
 ```bash
 ticket-bot login                          # 開啟瀏覽器登入
+ticket-bot iso-time "2026年3月7日(六) 12:00"
+                                          # 轉成 sale_time ISO 8601
 ticket-bot list                           # 列出活動場次
 ticket-bot run [--event X] [--date X]     # 搶票
                 [--area X] [--count N]
@@ -177,10 +197,12 @@ ticket-bot run [--event X] [--date X]     # 搶票
                 [--api]
 ticket-bot watch [--interval 3.0]         # 釋票監測
 ticket-bot countdown [--parallel] [--api] # NTP 精準倒數搶票
-ticket-bot bot [-p telegram|discord|all]  # 啟動 Bot
-ticket-bot monitor KEYWORDS              # Ticketmaster 事件監控
-ticket-bot label [--dir PATH]            # 互動式驗證碼標記
-ticket-bot prepare [--dir PATH]          # 轉換訓練資料格式
+
+# 選用：遠端控制 / 監控 / 訓練輔助，需要時再打開相關設定。
+# ticket-bot bot [-p telegram|discord|all]  # 啟動 Bot
+# ticket-bot monitor KEYWORDS               # Ticketmaster 事件監控
+# ticket-bot label [--dir PATH]             # 互動式驗證碼標記
+# ticket-bot prepare [--dir PATH]           # 轉換訓練資料格式
 ```
 
 ## Bot 指令
@@ -244,6 +266,41 @@ Full API 模式：
 ```
 
 `ticket-bot countdown --api` 會先等 `sale_time`，時間到後使用 API 流程搶票；搭配 `--parallel` 時，所有 sessions 都會跑完，不會因第一個帳號成功就取消其他帳號。
+
+### Docker
+
+Docker 映像是 Linux container，macOS 與 Linux 都能用同一份 image。
+
+建置：
+```bash
+docker build -t ticket-bot .
+```
+
+單次執行：
+```bash
+docker run --rm -it \
+  -v "$(pwd)/config.yaml:/opt/ticket-bot/config.yaml:ro" \
+  -v "$(pwd)/chrome_profile_a:/opt/ticket-bot/chrome_profile_a" \
+  -v "$(pwd)/chrome_profile_b:/opt/ticket-bot/chrome_profile_b" \
+  -v "$(pwd)/model:/opt/ticket-bot/model:ro" \
+  -v "$(pwd)/logs:/opt/ticket-bot/logs" \
+  -e BROWSER_ENGINE=nodriver \
+  -e BROWSER_HEADLESS=true \
+  -e BROWSER_EXECUTABLE_PATH=/usr/bin/chromium \
+  -e BROWSER_API_MODE=full \
+  ticket-bot countdown --api --parallel
+```
+
+Docker Compose：
+```bash
+docker compose -f docker-compose.example.yml up --build
+```
+
+`ticket-bot` 是容器預設 entrypoint，所以最後一段可以換成其他子命令，例如 `run --api --parallel`。若要用 `tixcraft_cookies.json` 補 cookie，可額外掛載下列選用 volume；多帳號建議優先使用各自的 `chrome_profile_*` 或 session 專屬 cookie 檔，避免帳號混用。
+
+```bash
+# -v "$(pwd)/tixcraft_cookies.json:/opt/ticket-bot/tixcraft_cookies.json:ro"
+```
 
 ## 雲端部署（GCP）
 
