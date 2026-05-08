@@ -1,21 +1,21 @@
 events:
-  - name: "活動名稱"
+  - name: "your_event"
     platform: tixcraft
     url: "https://tixcraft.com/activity/game/your_event"
-    ticket_count: 2
-    date_keyword: ""               # 場次日期篩選（留空 = 第一個可用）
-    area_keyword: ""               # 區域篩選（留空 = 第一個可用）
-    sale_time: ""                  # 倒數模式用，ISO 8601 格式，如 "2026-04-15T12:00:00+08:00"
+    ticket_count: 1
+    date_keyword: "2026/06/16"     # 場次日期篩選（留空 = 第一個可用）
+    area_keyword: "3500"           # 區域篩選（留空 = 第一個可用；可填票價或區域關鍵字）
+    sale_time: "2026-03-07T12:00:00+08:00" # 倒數模式用；可用 ticket-bot iso-time "2026年3月7日(六) 12:00" 轉換
     presale_code: ""
 
 browser:
   engine: nodriver                 # nodriver（推薦）或 playwright
-  headless: false
+  headless: true
   user_data_dir: "./chrome_profile"
   pre_warm: true
   lang: "zh-TW"
   executable_path: ""              # 留空自動偵測，或指定 Chrome 路徑
-  api_mode: "off"                  # off=純瀏覽器 / checkout=結帳API / full=全流程API
+  api_mode: "full"                 # off=純瀏覽器 / checkout=結帳API / full=全流程API（送單後手動付款）
 
 captcha:
   engine: ddddocr
@@ -28,37 +28,45 @@ captcha:
   custom_charset_path: "model/charset.json"      # 自訓練模型字元集路徑（推薦 json；txt 也支援）
   collect_dir: ""                  # 驗證碼收集目錄（留空不收集，填路徑啟用，如 "./captcha_samples"）
 
-notifications:
-  telegram:
-    enabled: false
-    chat_id: ""                    # 從 .env 讀取，或填在這裡
-  discord:
-    enabled: false
+# 通知功能（未使用先註解保留；需要 Telegram / Discord 時再打開）
+# notifications:
+#   telegram:
+#     enabled: false
+#     chat_id: ""                  # 從 .env 讀取，或填在這裡
+#   discord:
+#     enabled: false
 
-proxy:
-  enabled: false
-  rotate: true
-  servers: []
-  # - "http://user:pass@proxy-host:port"
+# Proxy（未使用先註解保留）
+# proxy:
+#   enabled: false
+#   rotate: true
+#   servers:
+#     - "http://user:pass@proxy-host:port"
 
-trace:
-  enabled: false
-  log_path: "./logs/tixcraft_trace.jsonl" # 記錄 cf-ray / redirect / set-cookie 名稱摘要
+# Trace（未使用先註解保留；除錯 Cloudflare / redirect / session affinity 時再打開）
+# trace:
+#   enabled: false
+#   log_path: "./logs/tixcraft_trace.jsonl" # 記錄 cf-ray / redirect / set-cookie 名稱摘要
 
-# Gemma 4 AI 助手（本地推理）
-gemma:
-  enabled: false                   # 啟用 Gemma 4 NLU + RL 元策略
-  backend: ollama                  # 推理後端：ollama（本地）
-  model: "gemma4:e4b"              # Ollama 模型名（需先 ollama pull）
-  ollama_url: "http://localhost:11434"
-  timeout: 30.0                    # 推理超時秒數
-  rl_advisor: true                 # 啟用 RL 元策略顧問（/advice 指令）
+# Gemma 4 AI 助手（本地推理；未使用先註解保留）
+# gemma:
+#   enabled: false                 # 啟用 Gemma 4 NLU + RL 元策略
+#   backend: ollama                # 推理後端：ollama（本地）
+#   model: "gemma4:e4b"            # Ollama 模型名（需先 ollama pull）
+#   ollama_url: "http://localhost:11434"
+#   timeout: 30.0                  # 推理超時秒數
+#   rl_advisor: true               # 啟用 RL 元策略顧問（/advice 指令）
 
-# 多帳號並行搶票（可選）
-# sessions:
-#   - name: "帳號A"
-#     user_data_dir: "./chrome_profile_a"
-#     proxy_server: ""
-#   - name: "帳號B"
-#     user_data_dir: "./chrome_profile_b"
-#     proxy_server: ""
+# 多帳號並行搶票
+# 先分別登入：
+#   ticket-bot login --session 帳號A
+#   ticket-bot login --session 帳號B
+sessions:
+  - name: "帳號A"
+    user_data_dir: "./chrome_profile_a"
+    proxy_server: ""
+    # cookie_file: ""              # 選用：session 專屬 cookie 檔
+  - name: "帳號B"
+    user_data_dir: "./chrome_profile_b"
+    proxy_server: ""
+    # cookie_file: ""              # 選用：session 專屬 cookie 檔
