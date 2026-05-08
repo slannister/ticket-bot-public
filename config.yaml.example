@@ -29,33 +29,33 @@ captcha:
   collect_dir: ""                  # 驗證碼收集目錄（留空不收集，填路徑啟用，如 "./captcha_samples"）
 
 # 通知功能（未使用先註解保留；需要 Telegram / Discord 時再打開）
-# notifications:
-#   telegram:
-#     enabled: false
-#     chat_id: ""                  # 從 .env 讀取，或填在這裡
-#   discord:
-#     enabled: false
+notifications:
+   telegram:
+     enabled: false
+     chat_id: ""                  # 從 .env 讀取，或填在這裡
+   discord:
+     enabled: false
 
 # Proxy（未使用先註解保留）
-# proxy:
-#   enabled: false
-#   rotate: true
-#   servers:
-#     - "http://user:pass@proxy-host:port"
+proxy:
+   enabled: false
+   rotate: true
+   servers:
+     - "http://user:pass@proxy-host:port"
 
 # Trace（未使用先註解保留；除錯 Cloudflare / redirect / session affinity 時再打開）
-# trace:
-#   enabled: false
-#   log_path: "./logs/tixcraft_trace.jsonl" # 記錄 cf-ray / redirect / set-cookie 名稱摘要
+trace:
+   enabled: false
+   log_path: "./logs/tixcraft_trace.jsonl" # 記錄 cf-ray / redirect / set-cookie 名稱摘要
 
 # Gemma 4 AI 助手（本地推理；未使用先註解保留）
-# gemma:
-#   enabled: false                 # 啟用 Gemma 4 NLU + RL 元策略
-#   backend: ollama                # 推理後端：ollama（本地）
-#   model: "gemma4:e4b"            # Ollama 模型名（需先 ollama pull）
-#   ollama_url: "http://localhost:11434"
-#   timeout: 30.0                  # 推理超時秒數
-#   rl_advisor: true               # 啟用 RL 元策略顧問（/advice 指令）
+gemma:
+   enabled: false                 # 啟用 Gemma 4 NLU + RL 元策略
+   backend: ollama                # 推理後端：ollama（本地）
+   model: "gemma4:e4b"            # Ollama 模型名（需先 ollama pull）
+   ollama_url: "http://localhost:11434"
+   timeout: 30.0                  # 推理超時秒數
+   rl_advisor: true               # 啟用 RL 元策略顧問（/advice 指令）
 
 # 多帳號並行搶票
 # 先分別登入：
