@@ -59,6 +59,7 @@ async def countdown_activate(
     sale_time: datetime,
     action,
     latency_ms: float | None = None,
+    burst: bool = True,
 ) -> None:
     """
     NTP 同步倒數，精準在 sale_time 執行 action。
@@ -68,6 +69,7 @@ async def countdown_activate(
         sale_time: 開賣時間（需含 timezone）
         action: async callable，到時間時執行
         latency_ms: 網路延遲 (ms)，None 則自動測量
+        burst: True 時依 burst pattern 多次觸發 action；False 時只觸發一次
     """
     offset = get_ntp_offset()
     target_ts = sale_time.timestamp()
@@ -81,14 +83,19 @@ async def countdown_activate(
         await action()
         return
 
-    # 測量延遲 & 選擇 burst pattern
-    if latency_ms is None:
-        latency_ms = _measure_latency()
-    pattern_name, offsets = _burst_bandit.select(latency_ms)
-    logger.info(
-        "倒數開始，距開賣 %.1f 秒 | 延遲 %.0fms | burst=%s %s",
-        remaining, latency_ms, pattern_name, offsets,
-    )
+    if burst:
+        # 測量延遲 & 選擇 burst pattern
+        if latency_ms is None:
+            latency_ms = _measure_latency()
+        pattern_name, offsets = _burst_bandit.select(latency_ms)
+        logger.info(
+            "倒數開始，距開賣 %.1f 秒 | 延遲 %.0fms | burst=%s %s",
+            remaining, latency_ms, pattern_name, offsets,
+        )
+    else:
+        pattern_name = "single-shot"
+        offsets = [0.0]
+        logger.info("倒數開始，距開賣 %.1f 秒 | mode=%s", remaining, pattern_name)
 
     # 粗略等待：距開賣 >2 秒時用 sleep
     while True:
@@ -103,6 +110,13 @@ async def countdown_activate(
     wait_until = target_ts + first_offset - 0.001
     while corrected_now() < wait_until:
         await asyncio.sleep(0.001)
+
+    if not burst:
+        while corrected_now() < target_ts:
+            await asyncio.sleep(0.001)
+        logger.info("倒數到點，執行 action 一次")
+        await action()
+        return
 
     # RL burst：按選定的 pattern 發射
     logger.info("進入 RL burst 模式: %s", pattern_name)

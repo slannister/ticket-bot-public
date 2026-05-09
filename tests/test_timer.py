@@ -48,3 +48,20 @@ async def test_countdown_near_future():
         await countdown_activate(future, action)
 
     assert called is True
+
+
+@pytest.mark.asyncio
+async def test_countdown_without_burst_runs_action_once():
+    """burst 關閉時，完整搶票流程只會被觸發一次"""
+    calls = 0
+
+    async def action():
+        nonlocal calls
+        calls += 1
+
+    future = datetime.now(timezone.utc) + timedelta(seconds=0.05)
+
+    with patch("ticket_bot.utils.timer.get_ntp_offset", return_value=0.0):
+        await countdown_activate(future, action, burst=False)
+
+    assert calls == 1
