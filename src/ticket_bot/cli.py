@@ -759,7 +759,7 @@ def countdown(ctx, event, parallel, api):
                         if not success:
                             await watch_bot.close()
 
-            await countdown_activate(sale_time, _go, burst=False)
+            await countdown_activate(sale_time, _go)
 
     asyncio.run(_countdown())
 
