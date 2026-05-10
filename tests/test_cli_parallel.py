@@ -83,6 +83,7 @@ def test_run_api_parallel_waits_for_all_sessions(monkeypatch, tmp_path):
 def test_countdown_api_parallel_waits_for_all_sessions(monkeypatch, tmp_path):
     config_path = _write_parallel_config(tmp_path)
     created_use_api_values: list[bool] = []
+    countdown_burst_values: list[bool] = []
     started: list[str] = []
     prewarmed: list[str] = []
     completed: list[str] = []
@@ -110,7 +111,8 @@ def test_countdown_api_parallel_waits_for_all_sessions(monkeypatch, tmp_path):
         created_use_api_values.append(use_api)
         return FakeCountdownBot(session.name)
 
-    async def fake_countdown_activate(_sale_time, action, latency_ms=None):
+    async def fake_countdown_activate(_sale_time, action, latency_ms=None, burst=True):
+        countdown_burst_values.append(burst)
         await action()
 
     monkeypatch.setattr("ticket_bot.cli._create_platform_bot", fake_create_platform_bot)
@@ -120,6 +122,7 @@ def test_countdown_api_parallel_waits_for_all_sessions(monkeypatch, tmp_path):
 
     assert result.exit_code == 0, result.output
     assert created_use_api_values == [True, True]
+    assert countdown_burst_values == [False]
     assert started == ["account_a", "account_b"]
     assert prewarmed == ["account_a", "account_b"]
     assert completed == ["account_a", "account_b"]
@@ -147,7 +150,7 @@ def test_countdown_api_parallel_reports_each_session_result(monkeypatch, tmp_pat
     def fake_create_platform_bot(_cfg, _ev, session, use_api=False):
         return FakeCountdownBot(session.name)
 
-    async def fake_countdown_activate(_sale_time, action, latency_ms=None):
+    async def fake_countdown_activate(_sale_time, action, latency_ms=None, burst=True):
         await action()
 
     monkeypatch.setattr("ticket_bot.cli._create_platform_bot", fake_create_platform_bot)

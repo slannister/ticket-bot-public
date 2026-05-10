@@ -9,10 +9,10 @@ tixcraft 自動搶票機器人。支援 Telegram / Discord 遠端指令控制，
 - **三種搶票模式**
   - `off` — 全流程由瀏覽器操作（穩定，適合本機）
   - `checkout` — 瀏覽器跑前段（場次/區域），ticket submit 用 API（較快）
-  - `full` — 瀏覽器做登入與 session，場次/區域/submit 走 API；送單成功後停在訂單頁，付款需手動完成（最快，適合雲端）
+  - `full` — 瀏覽器做登入與 session，場次/區域/submit 走 API；只在確認待付款資訊或既有票數占用時回報成功，付款需手動完成（最快，適合雲端）
   - `checkout` / `full` 仍會啟動瀏覽器；若 `headless: false` 會看到視窗，設 `headless: true` 可隱藏視窗
 - **釋票監測** — 持續刷新區域頁，偵測到票自動搶，中斷自動重啟
-- **NTP 精準倒數** — 同步網路時間，開賣瞬間啟動（毫秒級精度）
+- **NTP 精準倒數** — 同步網路時間，開賣瞬間啟動；API 倒數模式採單次觸發，避免完整流程重複送出
 - **即將開賣自動刷新** — 偵測 coming soon 頁面，隨機 2-5 秒間隔刷新
 - **多帳號並行** — 多 session 同時搶，所有帳號都會跑完自己的流程
 - **預售驗證自動填入** — 卡號前綴 / presale code 自動填寫（jQuery AJAX 提交）
@@ -266,6 +266,34 @@ Full API 模式：
 ```
 
 `ticket-bot countdown --api` 會先等 `sale_time`，時間到後使用 API 流程搶票；搭配 `--parallel` 時，所有 sessions 都會跑完，不會因第一個帳號成功就取消其他帳號。
+
+倒數模式目前有兩段等待：
+
+1. 距離開賣超過 10 分鐘時先待機，不啟動瀏覽器。
+2. 開賣前 10 分鐘自動啟動所有 session 的瀏覽器並預熱，時間到後只觸發一次完整搶票流程。
+
+### full 模式結果判斷
+
+`full` 模式不會自動付款，也不會只因為 POST 後跳到 `/ticket/order` 或 `/ticket/checkout` 就直接宣告成功。結果判斷原則如下：
+
+| Log / 狀態 | 意義 | CLI 結果 |
+|-----------|------|----------|
+| 看到付款表單、待付款資訊，或明確訂單訊號 | 訂單可進一步人工付款 | 成功 |
+| `已超過每場訂購張數限制 [#E0007]` | 帳號可能已有該場票數占用，需到會員訂單確認 | 成功並提示確認 |
+| `訂單頁仍在處理中` 持續到 timeout | 只代表送單後仍 pending，未確認訂單成立 | 失敗 |
+| `HTTP 200（非 redirect）` | 通常是驗證碼錯誤、表單未通過或被導回原頁 | 失敗並重試 |
+| `PerimeterXBlockedError` | 該 session 命中網站風控頁 | 失敗並停止該 session |
+
+實務上會員中心的 `My Tickets` / 訂單列表才是最後準據。若 log 顯示某帳號最後失敗，但先前曾經跳到 `/ticket/order` 或出現 `E0007`，代表可能已經有票數占用，應立即用同帳號確認訂單。
+
+### 多帳號並行行為
+
+`--parallel` 會讓每個 session 獨立跑完自己的流程：
+
+- 一個帳號成功不會取消其他帳號。
+- 一個帳號被 PerimeterX 或其他錯誤擋下，不代表其他帳號也失敗。
+- 每個帳號建議使用獨立 `user_data_dir`，避免 cookie/session 混用。
+- `checkout_relay.json` 只供本機 `checkout` 模式暫存 handoff 狀態，可能含 cookie/session，已列入 `.gitignore`，不要提交到 git。
 
 ### Docker
 

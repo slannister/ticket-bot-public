@@ -1017,9 +1017,9 @@ class TixcraftApiBot(TixcraftBot):
     ) -> tuple[bool, str, str]:
         """確認 full 模式送單後狀態。
 
-        full 模式不自動送出付款；POST 302 到 order/checkout 已代表送單被接受。
-        後續瀏覽器頁面可能因 headless 或風控長時間停在處理中，這時應停止重試
-        並請使用者到會員訂單確認，而不是把已占用的訂單誤判為失敗。
+        full 模式不自動送出付款；POST 302 到 order/checkout 只代表進入訂單
+        處理流程。必須看到付款表單、待付款資訊，或明確的既有訂單訊號，
+        才能回報成功；單純停在 Sit tight/pending 不可視為成功。
         """
         last_url = url_hint
         last_reason = "尚未讀取訂單頁"
@@ -1076,7 +1076,7 @@ class TixcraftApiBot(TixcraftBot):
                     await asyncio.sleep(interval)
 
         if "/ticket/order" in last_url or "/ticket/checkout" in last_url or last_url.rstrip("/").endswith("/order"):
-            return True, last_url, f"送單已被接受，但{last_reason}；請到會員訂單確認"
+            return False, last_url, last_reason
 
         return False, last_url, last_reason
 

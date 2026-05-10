@@ -78,3 +78,4 @@ model/*.bak.json
 ticket-filter/
 ticket-bot2/
 *.png
+checkout_relay.json

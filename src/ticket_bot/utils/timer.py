@@ -59,6 +59,7 @@ async def countdown_activate(
     sale_time: datetime,
     action,
     latency_ms: float | None = None,
+    burst: bool = True,
 ) -> None:
     """
     NTP 同步倒數，精準在 sale_time 執行 action。
@@ -68,6 +69,7 @@ async def countdown_activate(
         sale_time: 開賣時間（需含 timezone）
         action: async callable，到時間時執行
         latency_ms: 網路延遲 (ms)，None 則自動測量
+        burst: 是否使用 burst pattern 重複觸發 action
     """
     offset = get_ntp_offset()
     target_ts = sale_time.timestamp()
@@ -78,6 +80,22 @@ async def countdown_activate(
     remaining = target_ts - corrected_now()
     if remaining < 0:
         logger.warning("開賣時間已過 (%.1f 秒前)，立即執行", -remaining)
+        await action()
+        return
+
+    if not burst:
+        logger.info("倒數開始，距開賣 %.1f 秒 | burst=off", remaining)
+        while True:
+            remaining = target_ts - corrected_now()
+            if remaining <= 0:
+                break
+            if remaining > 2.0:
+                logger.info("  T-%.1fs", remaining)
+                await asyncio.sleep(min(remaining - 2.0, 1.0))
+            else:
+                await asyncio.sleep(min(remaining, 0.001))
+
+        logger.info("倒數時間到，單次執行 action")
         await action()
         return
 

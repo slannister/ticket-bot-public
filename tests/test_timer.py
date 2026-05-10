@@ -48,3 +48,29 @@ async def test_countdown_near_future():
         await countdown_activate(future, action)
 
     assert called is True
+
+
+@pytest.mark.asyncio
+async def test_countdown_without_burst_runs_action_once():
+    """完整搶票流程不可被 burst 重複觸發。"""
+    calls = 0
+
+    async def action():
+        nonlocal calls
+        calls += 1
+
+    future = datetime.now(timezone.utc) + timedelta(milliseconds=10)
+
+    with (
+        patch("ticket_bot.utils.timer.get_ntp_offset", return_value=0.0),
+        patch(
+            "ticket_bot.utils.timer._burst_bandit.select",
+            side_effect=AssertionError("burst=False 不應選擇 burst pattern"),
+        ),
+    ):
+        try:
+            await countdown_activate(future, action, latency_ms=10, burst=False)
+        except TypeError as exc:
+            pytest.fail(f"countdown_activate 應支援 burst=False: {exc}")
+
+    assert calls == 1

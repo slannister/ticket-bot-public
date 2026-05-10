@@ -450,7 +450,7 @@ async def test_fill_ticket_form_api_full_mode_stops_at_order_page_without_auto_c
 
 
 @pytest.mark.asyncio
-async def test_fill_ticket_form_api_full_mode_treats_pending_order_page_as_submitted(monkeypatch):
+async def test_fill_ticket_form_api_full_mode_rejects_pending_order_page_timeout(monkeypatch):
     class FakePage:
         def __init__(self):
             self.synced = []
@@ -524,8 +524,9 @@ async def test_fill_ticket_form_api_full_mode_treats_pending_order_page_as_submi
 
     ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
 
-    assert ok is True
-    assert bot.last_error == ""
+    assert ok is False
+    assert "訂單頁尚未確認成立" in bot.last_error
+    assert "訂單頁仍在處理中" in bot.last_error
 
 
 @pytest.mark.asyncio
