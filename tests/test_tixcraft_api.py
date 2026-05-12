@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
 
+import ticket_bot.platforms.tixcraft_api as tixcraft_api_module
 from ticket_bot.config import AppConfig, BrowserConfig, EventConfig, ProxyConfig, SessionConfig
 from ticket_bot.platforms.tixcraft_api import (
     DEFAULT_API_USER_AGENT,
@@ -29,6 +31,47 @@ ORDER_READY_HTML = """
   </body>
 </html>
 """
+
+
+@pytest.mark.asyncio
+async def test_write_checkout_relay_records_full_mode_status_and_timing(tmp_path, monkeypatch):
+    fake_module_file = tmp_path / "src" / "ticket_bot" / "platforms" / "tixcraft_api.py"
+    fake_module_file.parent.mkdir(parents=True)
+    fake_module_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(tixcraft_api_module, "__file__", str(fake_module_file))
+
+    config = AppConfig(
+        browser=BrowserConfig(engine="nodriver", api_mode="full"),
+        events=[EventConfig(name="ITZY", platform="tixcraft", url="https://tixcraft.com/activity/game/26_itzy")],
+    )
+    bot = TixcraftApiBot(config, config.events[0])
+    bot._http = SimpleNamespace(cookies={"TIXUISID": "sid-from-api"})
+    bot._selected_area_text = "2樓2B區"
+    bot.last_submit_timing = {"entry_to_post_response_ms": 1234.56}
+
+    await bot._write_checkout_relay(
+        "https://tixcraft.com/ticket/order",
+        mode="full",
+        status="order_ready",
+        final_url="https://tixcraft.com/ticket/checkout",
+        reason="訂單付款/確認表單已出現",
+    )
+
+    relay_path = tmp_path / "checkout_relay.json"
+    relay_data = json.loads(relay_path.read_text(encoding="utf-8"))
+
+    assert relay_data["timestamp"].endswith("+08:00")
+    assert relay_data["mode"] == "full"
+    assert relay_data["status"] == "order_ready"
+    assert relay_data["checkout_url"] == "https://tixcraft.com/ticket/order"
+    assert relay_data["final_url"] == "https://tixcraft.com/ticket/checkout"
+    assert relay_data["reason"] == "訂單付款/確認表單已出現"
+    assert relay_data["event_name"] == "ITZY"
+    assert relay_data["area"] == "2樓2B區"
+    assert relay_data["timing"] == {"entry_to_post_response_ms": 1234.56}
+    assert relay_data["cookies"] == [
+        {"name": "TIXUISID", "value": "sid-from-api", "domain": ".tixcraft.com", "path": "/"}
+    ]
 
 
 def test_load_cookies_from_json_preserves_browser_values(tmp_path, monkeypatch):
@@ -432,14 +475,16 @@ async def test_fill_ticket_form_api_full_mode_stops_at_order_page_without_auto_c
     async def fake_handle_order():
         calls["handle_order"] += 1
 
-    async def forbidden_write_checkout_relay(_checkout_url):
-        raise AssertionError("full mode should not write checkout relay for auto-checkout handoff")
+    relay_calls = []
+
+    async def fake_write_checkout_relay(_checkout_url, **metadata):
+        relay_calls.append((_checkout_url, metadata))
 
     monkeypatch.setattr(bot, "_api_get", fake_api_get)
     monkeypatch.setattr(bot, "_api_post", fake_api_post)
     monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
     monkeypatch.setattr(bot, "_handle_order", fake_handle_order)
-    monkeypatch.setattr(bot, "_write_checkout_relay", forbidden_write_checkout_relay)
+    monkeypatch.setattr(bot, "_write_checkout_relay", fake_write_checkout_relay)
 
     ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
 
@@ -447,6 +492,17 @@ async def test_fill_ticket_form_api_full_mode_stops_at_order_page_without_auto_c
     assert calls["handle_order"] == 0
     assert bot.page.url == "https://tixcraft.com/ticket/order"
     assert bot.last_error == ""
+    assert relay_calls == [
+        (
+            "https://tixcraft.com/ticket/order",
+            {
+                "mode": "full",
+                "status": "order_ready",
+                "final_url": "https://tixcraft.com/ticket/order",
+                "reason": "訂單付款/確認表單已出現",
+            },
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -513,20 +569,33 @@ async def test_fill_ticket_form_api_full_mode_rejects_pending_order_page_timeout
     async def forbidden_handle_order():
         raise AssertionError("full mode should not auto-checkout")
 
-    async def forbidden_write_checkout_relay(_checkout_url):
-        raise AssertionError("full mode should not write checkout relay for auto-checkout handoff")
+    relay_calls = []
+
+    async def fake_write_checkout_relay(_checkout_url, **metadata):
+        relay_calls.append((_checkout_url, metadata))
 
     monkeypatch.setattr(bot, "_api_get", fake_api_get)
     monkeypatch.setattr(bot, "_api_post", fake_api_post)
     monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
     monkeypatch.setattr(bot, "_handle_order", forbidden_handle_order)
-    monkeypatch.setattr(bot, "_write_checkout_relay", forbidden_write_checkout_relay)
+    monkeypatch.setattr(bot, "_write_checkout_relay", fake_write_checkout_relay)
 
     ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
 
     assert ok is False
     assert "訂單頁尚未確認成立" in bot.last_error
     assert "訂單頁仍在處理中" in bot.last_error
+    assert relay_calls == [
+        (
+            "https://tixcraft.com/ticket/order",
+            {
+                "mode": "full",
+                "status": "order_not_confirmed",
+                "final_url": "https://tixcraft.com/ticket/order",
+                "reason": "訂單頁仍在處理中",
+            },
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -598,19 +667,32 @@ async def test_fill_ticket_form_api_full_mode_treats_purchase_limit_alert_as_exi
     async def forbidden_handle_order():
         raise AssertionError("full mode should not auto-checkout")
 
-    async def forbidden_write_checkout_relay(_checkout_url):
-        raise AssertionError("full mode should not write checkout relay for auto-checkout handoff")
+    relay_calls = []
+
+    async def fake_write_checkout_relay(_checkout_url, **metadata):
+        relay_calls.append((_checkout_url, metadata))
 
     monkeypatch.setattr(bot, "_api_get", fake_api_get)
     monkeypatch.setattr(bot, "_api_post", fake_api_post)
     monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
     monkeypatch.setattr(bot, "_handle_order", forbidden_handle_order)
-    monkeypatch.setattr(bot, "_write_checkout_relay", forbidden_write_checkout_relay)
+    monkeypatch.setattr(bot, "_write_checkout_relay", fake_write_checkout_relay)
 
     ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
 
     assert ok is True
     assert bot.last_error == ""
+    assert relay_calls == [
+        (
+            "https://tixcraft.com/ticket/order",
+            {
+                "mode": "full",
+                "status": "existing_order",
+                "final_url": "https://tixcraft.com/ticket/order",
+                "reason": "已達每場訂購張數限制，帳號可能已有待付款訂單；請到會員訂單確認",
+            },
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -682,14 +764,14 @@ async def test_fill_ticket_form_api_full_mode_rejects_insufficient_seats_alert(m
     async def forbidden_handle_order():
         raise AssertionError("full mode should not auto-checkout")
 
-    async def forbidden_write_checkout_relay(_checkout_url):
-        raise AssertionError("full mode should not write checkout relay for auto-checkout handoff")
+    async def fake_write_checkout_relay(_checkout_url, **_metadata):
+        return None
 
     monkeypatch.setattr(bot, "_api_get", fake_api_get)
     monkeypatch.setattr(bot, "_api_post", fake_api_post)
     monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
     monkeypatch.setattr(bot, "_handle_order", forbidden_handle_order)
-    monkeypatch.setattr(bot, "_write_checkout_relay", forbidden_write_checkout_relay)
+    monkeypatch.setattr(bot, "_write_checkout_relay", fake_write_checkout_relay)
 
     ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
 
@@ -764,14 +846,14 @@ async def test_fill_ticket_form_api_full_mode_treats_order_blocked_after_redirec
     async def forbidden_handle_order():
         raise AssertionError("full mode should not auto-checkout")
 
-    async def forbidden_write_checkout_relay(_checkout_url):
-        raise AssertionError("full mode should not write checkout relay for auto-checkout handoff")
+    async def fake_write_checkout_relay(_checkout_url, **_metadata):
+        return None
 
     monkeypatch.setattr(bot, "_api_get", fake_api_get)
     monkeypatch.setattr(bot, "_api_post", fake_api_post)
     monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
     monkeypatch.setattr(bot, "_handle_order", forbidden_handle_order)
-    monkeypatch.setattr(bot, "_write_checkout_relay", forbidden_write_checkout_relay)
+    monkeypatch.setattr(bot, "_write_checkout_relay", fake_write_checkout_relay)
 
     ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
 
@@ -849,14 +931,14 @@ async def test_fill_ticket_form_api_full_mode_reports_login_redirect_after_order
     async def fake_handle_order():
         calls["handle_order"] += 1
 
-    async def forbidden_write_checkout_relay(_checkout_url):
-        raise AssertionError("full mode should not write checkout relay for auto-checkout handoff")
+    async def fake_write_checkout_relay(_checkout_url, **_metadata):
+        return None
 
     monkeypatch.setattr(bot, "_api_get", fake_api_get)
     monkeypatch.setattr(bot, "_api_post", fake_api_post)
     monkeypatch.setattr(bot, "_solve_captcha_api", fake_solve_captcha)
     monkeypatch.setattr(bot, "_handle_order", fake_handle_order)
-    monkeypatch.setattr(bot, "_write_checkout_relay", forbidden_write_checkout_relay)
+    monkeypatch.setattr(bot, "_write_checkout_relay", fake_write_checkout_relay)
 
     ok = await bot._fill_ticket_form_api("https://tixcraft.com/ticket/ticket/demo")
 

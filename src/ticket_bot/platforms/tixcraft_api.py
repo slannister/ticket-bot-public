@@ -799,8 +799,16 @@ class TixcraftApiBot(TixcraftBot):
             if not await self._refresh_session():
                 self._raise_login_expired()
 
-    async def _write_checkout_relay(self, checkout_url: str) -> None:
-        """寫出 checkout relay 檔案，供本機 relay 腳本接力結帳"""
+    async def _write_checkout_relay(
+        self,
+        checkout_url: str,
+        *,
+        mode: str = "checkout",
+        status: str = "",
+        final_url: str = "",
+        reason: str = "",
+    ) -> None:
+        """寫出 checkout/full handoff 紀錄，供本機查看送單時間與狀態。"""
         import json
         import os
         from datetime import datetime, timezone, timedelta
@@ -812,7 +820,11 @@ class TixcraftApiBot(TixcraftBot):
                     cookies.append({"name": k, "value": v, "domain": ".tixcraft.com", "path": "/"})
             relay_data = {
                 "timestamp": datetime.now(tz).isoformat(),
+                "mode": mode,
+                "status": status,
                 "checkout_url": checkout_url,
+                "final_url": final_url or checkout_url,
+                "reason": reason,
                 "cookies": cookies,
                 "event_name": self.event.name if self.event else "",
                 "area": getattr(self, "_selected_area_text", ""),
@@ -822,9 +834,19 @@ class TixcraftApiBot(TixcraftBot):
             relay_path = os.path.normpath(relay_path)
             with open(relay_path, "w") as f:
                 json.dump(relay_data, f, ensure_ascii=False)
-            logger.info("已寫出 checkout relay: %s (%d cookies)", relay_path, len(cookies))
+            logger.info("已寫出 checkout/full relay: %s (%d cookies)", relay_path, len(cookies))
         except Exception:
             logger.exception("寫出 checkout relay 失敗")
+
+    @staticmethod
+    def _full_relay_status(*, ready: bool, reason: str) -> str:
+        if ready and ("訂購張數限制" in reason or "可能已有" in reason):
+            return "existing_order"
+        if ready and "Browsing Activity" in reason:
+            return "order_blocked"
+        if ready:
+            return "order_ready"
+        return "order_not_confirmed"
 
     async def _sync_cookies_to_browser(self, *, include_auth: bool = False) -> None:
         """將 HTTP client 的 cookie 同步回瀏覽器（引擎無關）。
@@ -1609,6 +1631,13 @@ class TixcraftApiBot(TixcraftBot):
                         # full 模式只送單到訂單頁，不自動進付款流程，避免誤關視窗造成付款狀態遺失。
                         ready, final_url, reason = await self._wait_for_full_order_ready(
                             url_hint=redirect_url
+                        )
+                        await self._write_checkout_relay(
+                            redirect_url,
+                            mode="full",
+                            status=self._full_relay_status(ready=ready, reason=reason),
+                            final_url=final_url,
+                            reason=reason,
                         )
                         if ready:
                             self.last_error = ""
