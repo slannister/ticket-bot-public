@@ -67,6 +67,7 @@ config.*.local.yaml
 
 # 本機臨時整理區
 scratch/
+TECHNICAL_ANALYSIS.md
 
 # 公開版不應直接帶出的本機資料
 data/
